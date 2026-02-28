@@ -1,0 +1,33 @@
+# === Python Build Artifacts ===
+build/
+*.egg-info/
+__pycache__/
+*.pyc
+*.so
+
+# === C++ Build Artifacts (CMake & NVCC) ===
+csrc/build/
+csrc/CMakeCache.txt
+csrc/CMakeFiles/
+csrc/Makefile
+csrc/cmake_install.cmake
+csrc/compile_commands.json
+
+# === Compiled Binaries & Objects ===
+*.o
+*.a
+*.lib
+# 忽略编译出来的可执行文件
+csrc/test_suite
+csrc/server
+
+# === Temporary Files ===
+*.swp
+*~
+.DS_Store
+csrc/tmp.cu
+csrc/detect_cuda_version.cc
+
+# === VS Code / IDE settings (Optional) ===
+.vscode/
+.idea/

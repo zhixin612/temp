@@ -1,0 +1,66 @@
+#ifndef UTILS_H
+#define UTILS_H
+
+#include <iostream>
+#include <cstdio>  // 必需，为了 printf/fprintf
+#include <cstdlib>
+#include <cuda_runtime.h>
+#include <cuda.h>
+#include <cassert>
+
+// 红色错误日志 (输出到 stderr)
+#define LOGE(format, ...)                                                      \
+  fprintf(stderr, "[ERROR] %s:%d: " format "\n", __FILE__, __LINE__,           \
+          ##__VA_ARGS__);                                                      \
+  fflush(stderr);
+
+// 黄色/普通警告日志 (输出到 stderr)
+#define LOGW(format, ...)                                                      \
+  fprintf(stderr, "[WARN]  %s:%d: " format "\n", __FILE__, __LINE__,           \
+          ##__VA_ARGS__);                                                      \
+  fflush(stderr);
+
+// 绿色/普通信息日志 (输出到 stdout) -> 替代 std::cout
+#define LOGI(format, ...)                                                      \
+  fprintf(stdout, "[INFO]  " format "\n", ##__VA_ARGS__);                      \
+  fflush(stdout);
+
+#define ASSERT(cond, ...)                                                      \
+  {                                                                            \
+    if (!(cond)) {                                                             \
+      LOGE(__VA_ARGS__);                                                       \
+      assert(0);                                                               \
+    }                                                                          \
+  }
+
+#define WARN(cond, ...)                                                        \
+  {                                                                            \
+    if (!(cond)) {                                                             \
+      LOGE(__VA_ARGS__);                                                       \
+    }                                                                          \
+  }
+
+#define checkCudaErrors(val) check((val), #val, __FILE__, __LINE__)
+
+template <typename T>
+void check(T result, char const *const func, const char *const file, int const line) {
+    if (result) {
+        fprintf(stderr, "CUDA error at %s:%d code=%d \"%s\" \n", file, line, static_cast<unsigned int>(result), func);
+        fprintf(stderr, "Error string: %s\n", cudaGetErrorString(static_cast<cudaError_t>(result)));
+        cudaDeviceReset();
+        exit(99);
+    }
+}
+
+#define DRIVER_CHECK(call) \
+    do { \
+        CUresult result = call; \
+        if (result != CUDA_SUCCESS) { \
+            const char* errStr; \
+            cuGetErrorString(result, &errStr); \
+            LOGE("Driver API Error: %s", errStr); \
+            exit(1); \
+        } \
+    } while (0)
+
+#endif
