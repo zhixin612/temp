@@ -76,6 +76,7 @@ Worker::~Worker() {
     unmap_shm(shm_alloc_req_to_mgr);
 
     // 解除位图映射
+    // TODO:目前位图性能不佳，暂时没啥用，考虑后续删除
     if (shared_bitmap) {
         munmap(shared_bitmap, bitmap_size);
     }

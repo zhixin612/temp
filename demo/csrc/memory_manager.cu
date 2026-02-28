@@ -253,7 +253,8 @@ void MemoryManager::start_register_server() {
                         if (actual_count > 0) {
                             AllocResponse header;
                             header.count = (int)actual_count;
-
+                            
+                            // TODO:目前位图性能不佳，暂时没啥用，考虑后续删除
                             // if (actual_count <= 8192) {
                             //     // 模式 A: ID_LIST
                             //     header.mode = AllocMode::ID_LIST;

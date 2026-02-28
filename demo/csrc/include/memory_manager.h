@@ -37,6 +37,7 @@ public:
         std::string shm_free_req_name;
         std::string shm_alloc_req_name;
 
+        // TODO:目前位图性能不佳，暂时没啥用，考虑后续删除
         std::string shm_bitmap_name;
         uint8_t* shared_bitmap = nullptr; // 专门用于大 Batch 分配
         size_t bitmap_size;
