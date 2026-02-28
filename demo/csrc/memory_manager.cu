@@ -194,6 +194,7 @@ void MemoryManager::start_register_server() {
             strncpy(addr.sun_path, temp_uds.c_str(), sizeof(addr.sun_path) - 1);
             unlink(temp_uds.c_str());
             
+            // TODO:这个逻辑假设初始化时worker不会寄，寄了的逻辑还没写，先TODO
             if (bind(server_fd, (struct sockaddr*)&addr, sizeof(addr)) >= 0) {
                 listen(server_fd, 1);
                 int client_fd = accept(server_fd, NULL, NULL);
@@ -211,6 +212,7 @@ void MemoryManager::start_register_server() {
             }
 
             // 回收线程 (PULL) - 只负责监听共享内存并把 Page 回收到池子
+            // TODO:现在回收页没去重，是否重复全靠两端代码实现保证，后续可以考虑加一个去重
             ctx->free_thread = std::thread([this, ctx]() {
                 std::vector<int> free_buffer(IpcUtils::SPSCRingBuffer::CAPACITY);
 
@@ -286,8 +288,10 @@ void MemoryManager::start_register_server() {
                             // 记账
                             if (ctx->active.load()) {
                                 std::lock_guard<std::mutex> lock(ctx->page_mutex);
-                                for (size_t i = 0; i < actual_count; ++i) {
-                                    ctx->held_page_ids.insert(assigned_buffer[i]);
+                                if (ctx->active.load()) {
+                                    for (size_t i = 0; i < actual_count; ++i) {
+                                        ctx->held_page_ids.insert(assigned_buffer[i]);
+                                    }
                                 }
                             } else {
                                 // 极端情况：刚刚分好，Worker 断开了，紧急回收
@@ -296,7 +300,8 @@ void MemoryManager::start_register_server() {
                             
                             LOGI("worker %s PUSH: successfully dispatched %zu pages", ctx->identity.c_str(), actual_count);
                         } else {
-                            // 池子彻底空了
+                            // 没有page
+                            // TODO:缺少一个没有page时返回信号的逻辑
                             LOGI("worker %s PUSH: pool is currently empty, dispatched 0 pages", ctx->identity.c_str());
                         }
                     } else {
