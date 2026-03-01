@@ -17,7 +17,7 @@ public:
     void free(void* ptr, size_t size, int device, cudaStream_t stream);
 
 private:
-    Worker client;
+    Worker worker;
 };
 
 void init_global_allocator(const std::string& socket_path, size_t page_size);

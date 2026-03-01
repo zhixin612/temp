@@ -15,7 +15,7 @@ static std::mutex g_mutex;
 
 // 修改1：构造函数参数与新版的 Worker 对齐，传入 worker_id 而非 socket_path
 CUDAAllocator::CUDAAllocator(const std::string& worker_id, size_t page_sz)
-    : client(page_sz, worker_id) { 
+    : worker(page_sz, worker_id) { 
 }
 
 CUDAAllocator::~CUDAAllocator() {
@@ -26,11 +26,11 @@ void* CUDAAllocator::malloc(ssize_t size, int device, cudaStream_t stream) {
     if (size <= 0) return nullptr;
 
     // 计算需要的页数
-    size_t page_sz = client.getPageSize();
+    size_t page_sz = worker.getPageSize();
     int num_pages = (size + page_sz - 1) / page_sz;
 
     // 直接拿页，如果不够，内部逻辑会自旋等待或抛出异常
-    auto page_handles = client.getHandles(num_pages);
+    auto page_handles = worker.getHandles(num_pages);
 
     // TODO: 这里应该使用 CUDA VMM API 进行虚拟内存映射
     // 1. cuMemAddressReserve: 预留一段连续的虚拟内存地址空间

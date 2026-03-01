@@ -253,6 +253,9 @@ void MemoryManager::start_register_server() {
                         if (actual_count > 0) {
                             AllocResponse header;
                             header.count = (int)actual_count;
+
+                            static_assert(sizeof(AllocResponse) == sizeof(int) * 2, "AllocResponse size mismatch! Must be exactly 2 ints.");
+                            size_t header_ints = sizeof(AllocResponse) / sizeof(int);
                             
                             // TODO:目前位图性能不佳，暂时没啥用，考虑后续删除
                             // if (actual_count <= 8192) {
@@ -278,7 +281,7 @@ void MemoryManager::start_register_server() {
 
                             // 模式 A: ID_LIST
                             header.mode = AllocMode::ID_LIST;
-                            ctx->shm_alloc_res->push_bulk((int*)&header, 2);
+                            ctx->shm_alloc_res->push_bulk((int*)&header, header_ints);
                             
                             size_t s_cnt = 0;
                             while (s_cnt < actual_count) {
