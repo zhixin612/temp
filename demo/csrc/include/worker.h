@@ -10,8 +10,22 @@
 
 #include "concurrentqueue.h"
 #include "ipc_utils.h"
+#include <unordered_map>
 
 #include <cuda.h>
+
+// ==========================================
+// === 跨平台硬件退让宏 (解决 Cache Bouncing) ===
+// ==========================================
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    #include <immintrin.h>
+    #define CPU_PAUSE() _mm_pause()
+#elif defined(__aarch64__) || defined(__arm__)
+    #define CPU_PAUSE() asm volatile("yield" ::: "memory")
+#else
+    #include <thread>
+    #define CPU_PAUSE() std::this_thread::yield()
+#endif
 
 struct PageBatch {
     std::vector<int> ids;
@@ -35,9 +49,6 @@ public:
 
     // 根据 ID 将用完的页还给 Manager
     void releasePagesById(const std::vector<int>& ids);
-
-    // 从本地可用队列中弹出 num_pages 个页，交还给 Manager (保留声明以防你需要)
-    void releasePages(int num_pages);
 
     int getAvailableHandleCount() const {return available_handle_ids.size_approx();};
     size_t getPageSize() const { return pageSize; }

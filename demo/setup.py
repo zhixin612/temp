@@ -26,7 +26,7 @@ include_dirs = [
     get_pybind_include(user=True),
     os.path.join(SOURCE_DIR, 'include'),
     SOURCE_DIR,
-    os.path.join(CUDA_HOME, 'include'),
+    os.path.join(CUDA_HOME, 'include'), 
 ]
 
 library_dirs = [os.path.join(CUDA_HOME, 'lib64')]

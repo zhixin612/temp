@@ -18,19 +18,6 @@
 
 #include "include/utils.h"
 
-// ==========================================
-// === 跨平台硬件退让宏 (解决 Cache Bouncing) ===
-// ==========================================
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-    #include <immintrin.h>
-    #define CPU_PAUSE() _mm_pause()
-#elif defined(__aarch64__) || defined(__arm__)
-    #define CPU_PAUSE() asm volatile("yield" ::: "memory")
-#else
-    #include <thread>
-    #define CPU_PAUSE() std::this_thread::yield()
-#endif
-
 std::vector<std::string> split_config(const std::string& s, char delimiter) {
     std::vector<std::string> tokens;
     std::string token;
