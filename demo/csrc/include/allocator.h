@@ -3,66 +3,79 @@
 
 #include "worker.h"
 #include <cuda_runtime.h>
+#include <cuda.h>
 #include <unistd.h> // for ssize_t
 #include "include/concurrentqueue.h"
 #include <queue>
+#include <unordered_map>
+#include <mutex>
+#include <atomic>
+#include <thread>
+#include <vector>
+#include <memory>
 
-// 记录异步释放所需的信息
-struct FreeTask {
-    cudaEvent_t event;
+// 统一的元数据结构，记录指针生命周期内所需的所有信息
+struct PtrMeta {
     void* ptr;
     std::shared_ptr<std::vector<int>> page_ids;
     bool is_bypass;
-    size_t alloc_size;
+    size_t size;       // 请求的物理显存
+    size_t alloc_size; // 实际分配物理显存
     int device;
     cudaStream_t stream;
+    cudaEvent_t event; // 记录异步释放所需的 event
 };
 
-struct AllocMeta {
+// 预留给 Map 队列的结构体，后续可以扩展具体的 Map 参数
+struct MapTask {
+    void* ptr;
+    size_t alloc_size;
     std::shared_ptr<std::vector<int>> page_ids;
-    bool is_bypass; 
-    int device;
 };
 
 class CUDAAllocator {
 public:
-    CUDAAllocator(const std::string& worker_id, size_t page_sz, int device_id);
+    // 新增 min_handles 参数，默认值为 64
+    CUDAAllocator(const std::string& worker_id, size_t page_sz, int device_id, int min_handles = 64);
     ~CUDAAllocator();
 
-    // TODO:维护gloabl tensor作为buffer，如果global tensor内足够满足句柄/张量分配，那就从这里走
-    // 否则，不从global tensor内拿，走通信申请
-
     void* malloc(ssize_t size, int device, cudaStream_t stream);
-    
     void free(void* ptr, size_t size, int device, cudaStream_t stream);
+
+    void init_event_pool(int pool_size);
 
 private:
     int device;
+    int minimum_retained_handles; // 记录最少保留的句柄数量
     Worker worker;
 
     std::mutex global_tensor_mutex;
     std::mutex bypass_mutex;
 
     std::mutex map_mutex;
-    std::unordered_map<void*, AllocMeta> page_map;
+    std::unordered_map<void*, PtrMeta> page_map;
 
-    moodycamel::ConcurrentQueue<int> free_ids;
+    moodycamel::ConcurrentQueue<PtrMeta> pending_gc_tasks;    
+    moodycamel::ConcurrentQueue<PtrMeta> pending_unmap_tasks; 
+    moodycamel::ConcurrentQueue<MapTask> pending_map_tasks;   
 
-    moodycamel::ConcurrentQueue<FreeTask> pending_gc_tasks;  // 刚发起 free，等待轮询
-    moodycamel::ConcurrentQueue<FreeTask> ready_unmap_tasks; // Event 已就绪，等待 Unmap
+    moodycamel::ConcurrentQueue<cudaEvent_t> event_pool;
+    cudaEvent_t get_event();
+    void cycle_event(cudaEvent_t event);
 
     std::atomic<bool> gc_running;
     std::thread gc_thread;
-    std::thread unmap_thread;
+    std::thread mmu_thread; 
 
     void gc_worker_loop(); 
-    void unmap_worker_loop();
+    void mmu_worker_loop(); 
 
-    // 将 stream 传入 bypass_allocate
     void* bypass_allocate(size_t size, int num_pages, int device, cudaStream_t stream);
 };
 
-void init_global_allocator(const std::string& socket_path, size_t page_size, int device_id);
+// 全局初始化函数也加上参数
+void init_global_allocator(const std::string& socket_path, size_t page_size, int device_id, int min_handles = 64);
 void release_global_allocator();
+void init_global_event_pool(int pool_size);
 
 #endif // CUDA_ALLOCATOR_H

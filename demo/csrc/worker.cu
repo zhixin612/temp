@@ -37,8 +37,10 @@ Worker::Worker(size_t page_sz, const std::string& id, int device_id)
     cuCtxGetCurrent(&ctx);
     if (!ctx) {
         CUdevice dev;
-        cuDeviceGet(&dev, 0);
-        cuCtxCreate(&ctx, 0, dev);
+        cuDeviceGet(&dev, device); 
+        // 不要新建 Context，而是激活并使用设备的 Primary Context
+        cuDevicePrimaryCtxRetain(&ctx, dev); 
+        cuCtxSetCurrent(ctx);
     }
 
     connectToServer();

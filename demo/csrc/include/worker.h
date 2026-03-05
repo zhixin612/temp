@@ -41,7 +41,11 @@ public:
     // 根据 ID 将用完的页还给 Manager
     void releasePagesById(const std::vector<int>& ids);
 
-    inline int getAvailableHandleCount() const {return available_handle_ids.size_approx();};
+    inline void recycleHandleIds(const std::vector<int>& ids){
+        available_handle_ids.enqueue_bulk(ids.data(), ids.size());
+    }
+
+    inline int getAvailableHandleCount() const {return available_handle_ids.size_approx();}
     inline size_t getPageSize() const { return pageSize;}
     inline CUmemGenericAllocationHandle getHandleById(const int pageId) const {return cached_handles[pageId];}
 

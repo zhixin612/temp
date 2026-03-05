@@ -1,5 +1,4 @@
 import os
-
 import torch
 import cuda_memory  # pybind11 编译出来的模块
 import time
@@ -7,16 +6,18 @@ import uuid
 import statistics
 
 WORKER_ID = f"worker_{uuid.uuid4().hex[:8]}"
-PAGE_SIZE = 8 * 1024 * 1024
+PAGE_SIZE = 2 * 1024 * 1024
 
 class Allocator:
-    def __init__(self, worker_id=WORKER_ID, page_size=PAGE_SIZE):
+    # 增加 min_handles 参数
+    def __init__(self, worker_id=WORKER_ID, page_size=PAGE_SIZE, min_handles=64):
         local_rank = int(os.environ.get("LOCAL_RANK", "0"))
         cvd_str = os.environ.get("CUDA_VISIBLE_DEVICES", "0")
         physical_cards = cvd_str.split(",")
         device_id = int(physical_cards[local_rank])
         print(f"[Allocator] Initializing Global C++ Allocator for {worker_id} on device {device_id}...")
-        cuda_memory.init_allocator(worker_id, page_size, device_id)
+        
+        cuda_memory.init_allocator(worker_id, page_size, device_id, min_handles)
 
     def get_pytorch_allocator(self):
         so_path = cuda_memory.__file__
@@ -30,6 +31,15 @@ class Allocator:
         except AttributeError:
             print("[Error] Your PyTorch version is too old (<2.0). Please upgrade.")
             raise
+
+    def init_event_pool(self, pool_size=128):
+        """安全初始化 Event 池的类方法"""
+        print("[Allocator] Ensuring CUDA is initialized before creating Event Pool...")
+        if not torch.cuda.is_initialized():
+            torch.cuda.init()  # 强行拉起 PyTorch 的 Primary Context
+            
+        cuda_memory.init_event_pool(pool_size)
+        print(f"[Allocator] Event Pool initialized with {pool_size} events.")
 
     def __del__(self):
         if hasattr(cuda_memory, 'release_global_allocator'):
@@ -53,6 +63,8 @@ def test_correctness(test_sizes):
             # 申请张量并全部初始化为 1
             x = torch.ones(size_bytes, dtype=torch.uint8, device='cuda')
             torch.cuda.synchronize()
+            print(x.size())
+            print(x)
             
             # 验证数据正确性 (由于全为 1，sum 应该等于 size_bytes)
             # 对于非常大的张量，sum 可能会溢出 uint8，所以转换为 long 计算
@@ -197,22 +209,22 @@ def main():
         torch.cuda.memory.change_current_allocator(torch_alloc)
         print("[Py] Success!")
         
+        # 安全初始化 Event 池 (会自动检查并拉起 Context)
+        my_alloc_wrapper.init_event_pool(128)
+        
     except Exception as e:
         print(f"[Error] Initialization failed: {e}")
         return
 
-    print("\n[Py] Initializing CUDA (Warmup)...")
-    torch.cuda.init()
-
     # 从 1KB 到 8GB
     test_sizes = [
-        # 2 * 1024**2,           # 2 MB (刚好1页)
+        2 * 1024**2 + 1000,           # 2 MB (刚好1页)
         # 10 * 1024**2,          # 10 MB
         # 32 * 1024**2,          # 32 MB
         # 64 * 1024**2,          # 64 MB
         # 128 * 1024**2,         # 128 MB
         # 256 * 1024**2,         # 256 MB
-        8 * 1024**2,         # 512 MB
+        # 8 * 1024**2,         # 512 MB
         # 1 * 1024**3,           # 1 GB
         # 2 * 1024**3,           # 2 GB
         # 4 * 1024**3,           # 4 GB
@@ -225,7 +237,7 @@ def main():
     
     # 执行性能测试 (测时)
     # 默认执行 30 次迭代以获取有意义的统计数据
-    test_performance(test_sizes, iterations=30)
+    # test_performance(test_sizes, iterations=30)
     # test_performance_detailed(test_sizes, warmup_iterations=5, iterations=30)
 
 if __name__ == "__main__":
