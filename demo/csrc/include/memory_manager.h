@@ -57,7 +57,7 @@ public:
         ~ClientContext();
     };
 
-    MemoryManager(int num, size_t size);
+    MemoryManager(int num, size_t size, int device_id);
     ~MemoryManager();
 
     // 启动管理器的主循环与独立服务
@@ -72,6 +72,7 @@ private:
     // 共享内存工具
     IpcUtils::SPSCRingBuffer* create_shm_buffer(const std::string& name);
 
+    int device;
     const size_t pageSize;
     std::atomic<bool> running;
     

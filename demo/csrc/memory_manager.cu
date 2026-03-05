@@ -47,8 +47,8 @@ MemoryManager::ClientContext::~ClientContext() {
     shm_unlink(shm_bitmap_name.c_str()); 
 }
 
-MemoryManager::MemoryManager(int num, size_t size) 
-    : pageSize(size), free_queue(num), zmq_ctx(1) {
+MemoryManager::MemoryManager(int num, size_t size, int device_id) 
+    : pageSize(size), free_queue(num), zmq_ctx(1), device(device_id) {
     DRIVER_CHECK(cuInit(0));
     init(num);
     running.store(true);
@@ -79,7 +79,7 @@ void MemoryManager::init(int numPage) {
     CUmemAllocationProp prop = {};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    prop.location.id = 0;
+    prop.location.id = device;
     prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
 
     for (int i = 0; i < numPage; ++i) {
@@ -91,7 +91,7 @@ void MemoryManager::init(int numPage) {
         all_pages.push_back({handle, fd, pageSize, i});
         free_queue.enqueue(i);
     }
-    LOGI("Initialized %d pages.", numPage);
+    LOGI("Initialized %d pages on device %d.", numPage, device);
     
     start();
 }
@@ -109,7 +109,7 @@ IpcUtils::SPSCRingBuffer* MemoryManager::create_shm_buffer(const std::string& na
 void MemoryManager::start_register_server() {
     // 1. 初始化公开的 ZMQ 注册 Socket
     zmq::socket_t rep_socket(zmq_ctx, zmq::socket_type::rep);
-    std::string public_addr = "ipc:///tmp/kvcached_register_public.ipc";
+    std::string public_addr = "ipc:///tmp/kvcached_register_public_device" + std::to_string(device) + ".ipc";
     rep_socket.bind(public_addr);
     LOGI("Registration server listening on %s", public_addr.c_str());
 
@@ -372,42 +372,79 @@ void MemoryManager::start_register_server() {
     }
 }
 
-int main() {
+int main(int argc, char* argv[]) {
+    // 忽略 SIGPIPE 信号，防止对端断开连接时导致服务端直接 Crash
     signal(SIGPIPE, SIG_IGN);
 
-    size_t page_size = 2 * 1024 * 1024; // 2MB 
+    // 1. 解析命令行参数获取 device_id，默认值为 0
+    int device_id = 0;
+    if (argc > 1) {
+        try {
+            device_id = std::stoi(argv[1]);
+        } catch (const std::exception& e) {
+            std::cerr << "[Warning] Invalid device ID argument: " << argv[1] 
+                      << ". Using default device 0.\n";
+            device_id = 0;
+        }
+    }
+
+    // 2. [极其重要] 在获取显存信息前，必须先切换到目标显卡的 CUDA 上下文
+    cudaError_t err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) {
+        std::cerr << "[Error] Failed to set CUDA device " << device_id 
+                  << ": " << cudaGetErrorString(err) << std::endl;
+        return -1;
+    }
+
+    size_t page_size = 2 * 1024 * 1024; // 8MB 
     size_t free_bytes = 0;
     size_t total_bytes = 0;
 
-    cudaError_t err = cudaMemGetInfo(&free_bytes, &total_bytes);
+    // 3. 获取目标显卡的显存信息
+    err = cudaMemGetInfo(&free_bytes, &total_bytes);
     if (err != cudaSuccess) {
-        throw std::runtime_error(std::string("Failed to get CUDA memory info: ") + cudaGetErrorString(err));
+        std::cerr << "[Error] Failed to get CUDA memory info: " 
+                  << cudaGetErrorString(err) << std::endl;
+        return -1;
     }
 
+    // 4. 计算目标分配页数 (占据总显存的 95%)
     size_t target_bytes = static_cast<size_t>(total_bytes * 0.95);
     int total_pages = static_cast<int>(target_bytes / page_size);
 
     if (total_pages <= 0) {
-        throw std::runtime_error("Calculated total pages is 0. Not enough GPU memory.");
+        std::cerr << "[Error] Calculated total pages is 0. Not enough GPU memory.\n";
+        return -1;
     }
     if (target_bytes > free_bytes) {
-        std::string err_msg = "Cannot allocate 95% of total memory. "
-                              "Target: " + std::to_string(target_bytes / (1024*1024)) + " MB, "
-                              "but only " + std::to_string(free_bytes / (1024*1024)) + " MB is free.";
-        throw std::runtime_error(err_msg);
+        std::string err_msg = "Cannot allocate 95% of total memory. Target: " 
+                            + std::to_string(target_bytes / (1024*1024)) + " MB, "
+                            "but only " + std::to_string(free_bytes / (1024*1024)) + " MB is free.";
+        std::cerr << "[Error] " << err_msg << "\n";
+        return -1;
     }
 
+    // 5. 打印状态信息
     std::cout << "==========================================\n";
+    std::cout << "[MemoryManager] Target Device    : " << device_id << "\n";
     std::cout << "[MemoryManager] Total GPU Memory : " << total_bytes / (1024 * 1024) << " MB\n";
     std::cout << "[MemoryManager] Free GPU Memory  : " << free_bytes / (1024 * 1024) << " MB\n";
     std::cout << "[MemoryManager] Target (95%)     : " << target_bytes / (1024 * 1024) << " MB\n";
-    std::cout << "[MemoryManager] Total Pages (2MB): " << total_pages << "\n";
+    std::cout << "[MemoryManager] Total Pages      : " << total_pages << "\n";
     std::cout << "==========================================\n";
 
-    MemoryManager manager(total_pages, page_size); 
-    
-    // 阻塞主线程，等待退出信号
-    while (true) { std::this_thread::sleep_for(std::chrono::seconds(1)); }
+    // 6. 启动内存管理器，传入计算好的总页数、页大小以及指定的 device_id
+    try {
+        MemoryManager manager(total_pages, page_size, device_id); 
+        
+        // 阻塞主线程，保持服务运行
+        while (true) { 
+            std::this_thread::sleep_for(std::chrono::seconds(1)); 
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "[Fatal Error] Manager crashed: " << e.what() << "\n";
+        return -1;
+    }
     
     return 0;
 }

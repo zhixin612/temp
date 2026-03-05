@@ -27,31 +27,23 @@
     #define CPU_PAUSE() std::this_thread::yield()
 #endif
 
-struct PageBatch {
-    std::vector<int> ids;
-    std::vector<CUmemGenericAllocationHandle> handles;
-    
-    // 辅助函数，判断是否为空
-    bool empty() const { return ids.empty(); }
-    size_t size() const { return ids.size(); }
-};
-
 class Worker {
 public:
-    Worker(size_t page_sz, const std::string& identity);
+    Worker(size_t page_sz, const std::string& identity, int device);
     ~Worker();
 
     // 仅负责向 Manager 异步发送请求，不阻塞等待
     void requestPages(int num_pages);
 
     // 从可用队列中获取 num_pages 个页，并返回包含 ID 和 Handle 的结构体
-    PageBatch tryGetHandles(int num_pages);
+    size_t tryGetHandles(int num_pages, int* out_ptr);
 
     // 根据 ID 将用完的页还给 Manager
     void releasePagesById(const std::vector<int>& ids);
 
-    int getAvailableHandleCount() const {return available_handle_ids.size_approx();};
-    size_t getPageSize() const { return pageSize; }
+    inline int getAvailableHandleCount() const {return available_handle_ids.size_approx();};
+    inline size_t getPageSize() const { return pageSize;}
+    inline CUmemGenericAllocationHandle getHandleById(const int pageId) const {return cached_handles[pageId];}
 
 private:
     void connectToServer();
@@ -59,6 +51,7 @@ private:
     // 后台常驻线程，负责静默接收 Manager 分配的 ID 并压入 available_handle_ids
     void pullAllocatedIdsLoop();
 
+    int device;
     size_t pageSize;
     std::string identity;
     

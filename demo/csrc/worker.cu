@@ -26,8 +26,8 @@ std::vector<std::string> split_config(const std::string& s, char delimiter) {
     return tokens;
 }
 
-Worker::Worker(size_t page_sz, const std::string& id) 
-    : pageSize(page_sz), identity(id), running(true), zmq_ctx(1) {
+Worker::Worker(size_t page_sz, const std::string& id, int device_id) 
+    : pageSize(page_sz), identity(id), running(true), zmq_ctx(1), device(device_id) {
     
     signal(SIGPIPE, SIG_IGN);
 
@@ -72,12 +72,25 @@ Worker::~Worker() {
 void Worker::connectToServer() {
     // 1. ZMQ 注册握手
     zmq::socket_t reg_socket(zmq_ctx, zmq::socket_type::req);
-    reg_socket.connect("ipc:///tmp/kvcached_register_public.ipc");
+    
+    // 设置接收超时时间为 3000 毫秒 (3秒)
+    reg_socket.set(zmq::sockopt::linger, 0);
+    reg_socket.set(zmq::sockopt::rcvtimeo, 3000); 
+
+    std::string endpoint = "ipc:///tmp/kvcached_register_public_device" 
+        + std::to_string(device) + ".ipc";
+    reg_socket.connect(endpoint);
     reg_socket.send(zmq::buffer(identity), zmq::send_flags::none);
 
     zmq::message_t reply;
+    // recv 此时受超时控制。如果 3 秒内没收到回复，res 将为空。
     auto res = reg_socket.recv(reply, zmq::recv_flags::none);
-    (void)res;
+    
+    // 检查是否超时并抛出异常
+    if (!res) {
+        throw std::runtime_error("[Worker Error] Registration timeout! Server not running on device " + std::to_string(device));
+    }
+    
     std::string config = reply.to_string();
     
     auto parts = split_config(config, ',');
@@ -223,33 +236,10 @@ void Worker::pullAllocatedIdsLoop() {
 }
 
 // 尝试返回一定数量的 handle，但不保证返回指定数量
-PageBatch Worker::tryGetHandles(int num_pages) {
-    if (num_pages <= 0) return {};
-
-    PageBatch batch;
+size_t Worker::tryGetHandles(int num_pages, int* out_ptr) {
+    if (num_pages <= 0 || !out_ptr) return 0;
     
-    // 1. 预分配足够的空间来接收 ID
-    batch.ids.resize(num_pages);
-
-    // 2. 核心优化：直接让队列把 ID 写进 batch.ids 的内存中，实现 ID 的【零拷贝】！
-    size_t popped = available_handle_ids.try_dequeue_bulk(batch.ids.data(), num_pages);
-
-    if (popped == 0) {
-        return {}; // 没拿到，返回空 Batch
-    }
-
-    // 3. 将 ids 向量收缩到实际取出的数量 (resize 变小几乎是零开销，只是改个内部指针)
-    batch.ids.resize(popped);
-    
-    // 4. 分配 handles 向量的空间
-    batch.handles.resize(popped);
-
-    // 5. 仅需一层极度精简的 for 循环来查表映射 Handle
-    for (size_t i = 0; i < popped; ++i) {
-        batch.handles[i] = cached_handles[batch.ids[i]];
-    }
-
-    return batch;
+    return available_handle_ids.try_dequeue_bulk(out_ptr, num_pages);
 }
 
 void Worker::releasePagesById(const std::vector<int>& ids) {

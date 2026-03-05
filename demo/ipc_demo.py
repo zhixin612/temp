@@ -1,17 +1,25 @@
 import torch
 import time
 
-# 预热环境
-torch.empty(1, device='cuda')
+def test_cold_allocation():
+    # 1. 预热CUDA上下文（强制驱动初始化，防止把初始化几十毫秒的开销算进去）
+    torch.empty(1, device='cuda')
+    torch.cuda.synchronize()
+    
+    # 2. 强行清空PyTorch显存池，确保下一步分配无缓存可用，必须走底层物理分配
+    torch.cuda.empty_cache()
 
-# 模拟 10 次分配并立即填入数据（这才能体现带宽）
-st = time.time()
-for i in range(10):
-    # fill_(1) 会强制 GPU 真正去操作这块内存
-    x = torch.empty(2000 * 1024 * 1024, device='cuda', dtype=torch.uint8).fill_(1)
-    # 强制同步，确保这一轮分配和写入真的完了
-    torch.cuda.synchronize() 
+    # 512MB 的 float32 张量元素个数
+    num_elements = 512 * 1024 * 1024 // 4
 
-ed = time.time()
+    # 3. 严格的带同步测时
+    t0 = time.perf_counter()
+    tensor = torch.empty(num_elements, dtype=torch.float32, device='cuda')
+    torch.cuda.synchronize()
+    t1 = time.perf_counter()
 
-print(f"真实平均耗时: {(ed - st) * 1000 / 10:.2f} 毫秒")
+    elapsed_us = (t1 - t0) * 1_000_000
+    print(f"PyTorch 强制底层物理分配 512MB 耗时: {elapsed_us:.2f} 微秒")
+
+if __name__ == "__main__":
+    test_cold_allocation()
