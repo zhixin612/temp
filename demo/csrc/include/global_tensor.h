@@ -10,6 +10,7 @@
 #include <memory>
 #include <cuda.h>
 #include <zmq.hpp>
+#include <deque>
 
 #include "concurrentqueue.h"
 #include "ipc_utils.h"
@@ -21,11 +22,10 @@ struct UnmapJob {
     CUdeviceptr v_addr;
     size_t capacity;
     std::vector<int> mapped_page_ids;
-    size_t transferred_pages;
     size_t current_idx;
     bool is_bypass;
 
-    UnmapJob() : v_addr(0), capacity(0), transferred_pages(0), current_idx(0), is_bypass(false) {}
+    UnmapJob() : v_addr(0), capacity(0), current_idx(0), is_bypass(false) {}
 };
 
 struct TensorMeta {
@@ -34,12 +34,11 @@ struct TensorMeta {
     size_t head;                     
     size_t tail;                     
     std::unordered_set<void*> active_ptrs; 
-    std::vector<int> mapped_page_ids;      
-    size_t transferred_pages;        
-    bool is_active;                  
+    std::deque<int> mapped_page_ids;
+    bool is_active;         
     std::mutex mtx;
 
-    TensorMeta(size_t cap) : v_addr(0), capacity(cap), head(0), tail(0), transferred_pages(0), is_active(true) {}
+    TensorMeta(size_t cap) : v_addr(0), capacity(cap), head(0), tail(0), is_active(true) {}
 };
 
 class GlobalTensor {
@@ -57,13 +56,13 @@ public:
     // --- 新增的供 Allocator 提取 Unmap 作业及映射尾部的接口 ---
     bool extract_unmap_job(UnmapJob& job);
     bool has_dead_blocks_approx() const;
-    void map_page_to_tail(int page_id);
+    void map_pages_to_tail(const int* page_ids, size_t count);
 
 private:
-    void create_new_block();
+    void create_new_tensor();
     
     // 标记块为死亡，推入待解绑队列，取代原本的 free_block
-    void mark_block_dead(std::shared_ptr<TensorMeta> block); 
+    void mark_tensor_dead(std::shared_ptr<TensorMeta> tensor); 
 
     Worker* worker;
     std::vector<CUmemGenericAllocationHandle> cached_handles;
@@ -71,10 +70,10 @@ private:
     int device;
 
     std::mutex gt_mutex; 
-    std::vector<std::shared_ptr<TensorMeta>> blocks;
-    std::shared_ptr<TensorMeta> current_block;
+    std::vector<std::shared_ptr<TensorMeta>> tensors;
+    std::shared_ptr<TensorMeta> current_tensor;
 
-    moodycamel::ConcurrentQueue<UnmapJob> dead_blocks_queue; // 死亡的 block 队列
+    moodycamel::ConcurrentQueue<UnmapJob> dead_tensors_queue; // 死亡的 block 队列
 };
 
 #endif // GLOBAL_TENSOR_H

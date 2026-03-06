@@ -27,11 +27,6 @@ struct PtrMeta {
     cudaEvent_t event; 
 };
 
-// MapTask 不再需要 ptr 等参数，仅需 page_id 来推给 global tensor
-struct MapTask {
-    int page_id;
-};
-
 class CUDAAllocator {
 public:
     CUDAAllocator(const std::string& worker_id, size_t page_sz, int device_id, int min_handles = 64, size_t virtual_size = 5ULL * 1024 * 1024 * 1024 * 1024);
@@ -47,7 +42,7 @@ private:
     int minimum_retained_handles; 
 
     CUcontext primary_ctx;
-    
+
     Worker worker;
     GlobalTensor* global_tensor;
 
@@ -59,7 +54,7 @@ private:
     
     // 修改为 UnmapJob 的无锁队列
     moodycamel::ConcurrentQueue<UnmapJob> pending_unmap_jobs; 
-    moodycamel::ConcurrentQueue<MapTask> pending_map_tasks;   
+    moodycamel::ConcurrentQueue<int> pending_map_tasks;   
 
     moodycamel::ConcurrentQueue<cudaEvent_t> event_pool;
     cudaEvent_t get_event();
