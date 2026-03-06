@@ -14,19 +14,6 @@
 
 #include <cuda.h>
 
-// ==========================================
-// === 跨平台硬件退让宏 (解决 Cache Bouncing) ===
-// ==========================================
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-    #include <immintrin.h>
-    #define CPU_PAUSE() _mm_pause()
-#elif defined(__aarch64__) || defined(__arm__)
-    #define CPU_PAUSE() asm volatile("yield" ::: "memory")
-#else
-    #include <thread>
-    #define CPU_PAUSE() std::this_thread::yield()
-#endif
-
 class Worker {
 public:
     Worker(size_t page_sz, const std::string& identity, int device);
@@ -35,7 +22,7 @@ public:
     // 仅负责向 Manager 异步发送请求，不阻塞等待
     void requestPages(int num_pages);
 
-    // 从可用队列中获取 num_pages 个页，并返回包含 ID 和 Handle 的结构体
+    // 从可用队列中获取 num_pages 个页
     size_t tryGetHandles(int num_pages, int* out_ptr);
 
     // 根据 ID 将用完的页还给 Manager
@@ -48,6 +35,7 @@ public:
     inline int getAvailableHandleCount() const {return available_handle_ids.size_approx();}
     inline size_t getPageSize() const { return pageSize;}
     inline CUmemGenericAllocationHandle getHandleById(const int pageId) const {return cached_handles[pageId];}
+    const std::vector<CUmemGenericAllocationHandle>& getCachedHandles() const { return cached_handles; }
 
 private:
     void connectToServer();

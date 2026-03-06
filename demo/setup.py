@@ -18,6 +18,7 @@ sources = [
     # 注意：不再需要 bindings.cpp，因为我们在 allocator.cpp 里写了 PYBIND11_MODULE
     os.path.join(SOURCE_DIR, 'allocator.cpp'),
     os.path.join(SOURCE_DIR, 'worker.cu'),
+    os.path.join(SOURCE_DIR, 'global_tensor.cpp'),
     os.path.join(SOURCE_DIR, 'bindings.cpp'),
 ]
 

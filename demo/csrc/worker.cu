@@ -26,8 +26,9 @@ std::vector<std::string> split_config(const std::string& s, char delimiter) {
     return tokens;
 }
 
-Worker::Worker(size_t page_sz, const std::string& id, int device_id) 
-    : pageSize(page_sz), identity(id), running(true), zmq_ctx(1), device(device_id) {
+Worker::Worker(size_t page_sz, const std::string& id, int physical_device_id) 
+    // Worker 内部的 this->device 保存物理 ID，专供 connectToServer 拼接 UDS 路径
+    : pageSize(page_sz), identity(id), running(true), zmq_ctx(1), device(physical_device_id) {
     
     signal(SIGPIPE, SIG_IGN);
 
@@ -36,13 +37,16 @@ Worker::Worker(size_t page_sz, const std::string& id, int device_id)
     CUcontext ctx;
     cuCtxGetCurrent(&ctx);
     if (!ctx) {
+        int logical_device = 0;
+        cudaGetDevice(&logical_device); // 获取相对编号
+        
         CUdevice dev;
-        cuDeviceGet(&dev, device); 
-        // 不要新建 Context，而是激活并使用设备的 Primary Context
+        cuDeviceGet(&dev, logical_device); // 使用相对编号获取设备
         cuDevicePrimaryCtxRetain(&ctx, dev); 
         cuCtxSetCurrent(ctx);
     }
 
+    // 这里内部依然使用 this->device (物理 ID 4) 去连 ZMQ 和 UDS，完美对接！
     connectToServer();
 }
 
