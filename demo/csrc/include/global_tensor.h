@@ -6,21 +6,19 @@
 #include <atomic>
 #include <thread>
 #include <mutex>
-#include <unordered_set>
 #include <memory>
 #include <cuda.h>
-#include <zmq.hpp>
 #include <deque>
 
-#include "concurrentqueue.h"
-#include "ipc_utils.h"
-#include "utils.h"
-#include "worker.h"
+#include "include/concurrentqueue.h"
+#include "include/ipc_utils.h"
+#include "include/utils.h"
+#include "include/worker.h"
 
-// 统一定义 UnmapJob 结构，用于描述一个待解绑的完整任务块
 struct UnmapJob {
     CUdeviceptr v_addr;
     size_t capacity;
+    size_t mapped_tail;
     std::vector<int> mapped_page_ids;
     size_t current_idx;
     bool is_bypass;
@@ -33,12 +31,11 @@ struct TensorMeta {
     size_t capacity;
     size_t head;                     
     size_t tail;                     
-    std::unordered_set<void*> active_ptrs; 
-    std::deque<int> mapped_page_ids;
+    std::deque<int> mapped_page_ids; // 仅作为中转站，分配后立刻 pop
     bool is_active;         
-    std::mutex mtx;
+    std::atomic<int> active_allocations; 
 
-    TensorMeta(size_t cap) : v_addr(0), capacity(cap), head(0), tail(0), is_active(true) {}
+    TensorMeta(size_t cap) : v_addr(0), capacity(cap), head(0), tail(0), is_active(true), active_allocations(0) {}
 };
 
 class GlobalTensor {
@@ -46,22 +43,18 @@ public:
     GlobalTensor(Worker* worker,
                  const std::vector<CUmemGenericAllocationHandle>& handles, 
                  int device, 
-                 size_t virtual_size = 5ULL * 1024 * 1024 * 1024 * 1024
-                );
+                 size_t virtual_size = 5ULL * 1024 * 1024 * 1024 * 1024);
     ~GlobalTensor();
 
-    void* malloc(size_t size, cudaStream_t stream);
-    void free(void* ptr);
+    void* malloc(size_t size, cudaStream_t stream, std::vector<int>& out_page_ids);
+    void free(void* ptr, const std::vector<int>& page_ids);
 
-    // --- 新增的供 Allocator 提取 Unmap 作业及映射尾部的接口 ---
     bool extract_unmap_job(UnmapJob& job);
-    bool has_dead_blocks_approx() const;
+    bool has_dead_tensors_approx() const;
     void map_pages_to_tail(const int* page_ids, size_t count);
 
 private:
     void create_new_tensor();
-    
-    // 标记块为死亡，推入待解绑队列，取代原本的 free_block
     void mark_tensor_dead(std::shared_ptr<TensorMeta> tensor); 
 
     Worker* worker;
@@ -69,11 +62,14 @@ private:
     size_t virtual_size;
     int device;
 
+    std::unique_ptr<std::atomic<int>[]> page_ref_counts;
+
     std::mutex gt_mutex; 
+    std::mutex tensor_list_mutex;
     std::vector<std::shared_ptr<TensorMeta>> tensors;
     std::shared_ptr<TensorMeta> current_tensor;
 
-    moodycamel::ConcurrentQueue<UnmapJob> dead_tensors_queue; // 死亡的 block 队列
+    moodycamel::ConcurrentQueue<UnmapJob> dead_tensors_queue; 
 };
 
 #endif // GLOBAL_TENSOR_H

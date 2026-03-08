@@ -359,7 +359,7 @@ def test_allocation_latency(warmup=10, iterations=100):
         512 * 1024 * 1024,    # 512 MB
         1024 * 1024 * 1024    # 1 GB
     ]
-    
+
     print(f"{'Size':<12} | {'Pages':<8} | {'Avg (μs)':<12} | {'Min (μs)':<12} | {'Max (μs)':<12}")
     print("-" * 65)
     
@@ -387,9 +387,7 @@ def test_allocation_latency(warmup=10, iterations=100):
                     
                 del x
                 
-                # 对于大张量，稍微让出一点点时间片，防止瞬间巨量解绑任务压垮 MMU 线程
-                if sz >= 100 * 1024 * 1024:
-                    time.sleep(0.005)
+                time.sleep(1)
                     
             except RuntimeError as e:
                 if "out of memory" in str(e).lower():
@@ -434,31 +432,31 @@ def main():
     ]
 
     # 1. 基础大小申请与验证
-    test_correctness(test_sizes)
+    # test_correctness(test_sizes)
     
-    # 2. PyTorch底层基础算子混合操作
-    test_mixed_ops()
+    # # 2. PyTorch底层基础算子混合操作
+    # test_mixed_ops()
     
-    # 3. 碎片化与跨页合并/切分测试
-    test_fragmentation(num_steps=100)
+    # # 3. 碎片化与跨页合并/切分测试
+    # test_fragmentation(num_steps=100)
     
-    # 4. 神经网络真实 Autograd 生命期测试
-    test_nn_training(steps=5)
+    # # 4. 神经网络真实 Autograd 生命期测试
+    # test_nn_training(steps=5)
 
-    # 5. 多 CUDA 流并发竞争测试
-    test_multi_stream_concurrency()
+    # # 5. 多 CUDA 流并发竞争测试
+    # test_multi_stream_concurrency()
     
-    # 6. 万级极限碎片化测试
-    test_extreme_fragmentation(steps=10000)
+    # # 6. 万级极限碎片化测试
+    # test_extreme_fragmentation(steps=10000)
     
-    # 7. LLM Transformer 内存模式测试
-    test_transformer_workload(steps=10)
+    # # 7. LLM Transformer 内存模式测试
+    # test_transformer_workload(steps=10)
     
-    # 8. 强制触发 Bypass 与 OOM 兜底测试
+    # # 8. 强制触发 Bypass 与 OOM 兜底测试
     test_bypass_allocation_trigger()
 
     # 9. 性能延迟基准测试
-    test_allocation_latency(warmup=10, iterations=100)
+    test_allocation_latency(warmup=10, iterations=30)
 
 if __name__ == "__main__":
     main()

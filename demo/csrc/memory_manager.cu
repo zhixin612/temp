@@ -269,26 +269,35 @@ void MemoryManager::start_register_server() {
                             header.mode = AllocMode::ID_LIST;
                             ctx->shm_alloc_res->push_bulk((int*)&header, header_ints);
                             
+                            // 1. 修复死循环：加入活跃状态检查
                             size_t s_cnt = 0;
-                            while (s_cnt < actual_count) {
+                            while (s_cnt < actual_count && ctx->active.load() && running.load()) {
                                 s_cnt += ctx->shm_alloc_res->push_bulk(assigned_buffer.data() + s_cnt, actual_count - s_cnt);
                                 if (s_cnt < actual_count) CPU_PAUSE();
                             }
 
-                            // 记账
-                            if (ctx->active.load()) {
+                            // 2. 修复记账泄漏：使用统一的 flag 判断是否成功挂载到上下文中
+                            bool recorded = false;
+
+                            // 只有在全部 push 成功的情况下，才去尝试记账
+                            if (s_cnt == actual_count && ctx->active.load()) {
                                 std::lock_guard<std::mutex> lock(ctx->page_mutex);
+                                // 拿到锁后再次确认存活状态
                                 if (ctx->active.load()) {
                                     for (size_t i = 0; i < actual_count; ++i) {
                                         ctx->held_page_ids.insert(assigned_buffer[i]);
                                     }
+                                    recorded = true; // 明确标记记账成功
                                 }
-                            } else {
-                                // 极端情况：刚刚分好，Worker 断开了，紧急回收
-                                free_queue.enqueue_bulk(assigned_buffer.data(), actual_count);
                             }
-                            
-                            LOGI("worker %s PUSH: successfully dispatched %zu pages", ctx->identity.c_str(), actual_count);
+
+                            // 3. 统一回收逻辑：只要没成功记账，这批 Page 必须无条件退回物理池
+                            if (!recorded) {
+                                LOGW("Worker %s disconnected during allocation, rolling back %zu pages", ctx->identity.c_str(), actual_count);
+                                free_queue.enqueue_bulk(assigned_buffer.data(), actual_count);
+                            } else {
+                                LOGI("worker %s PUSH: successfully dispatched %zu pages", ctx->identity.c_str(), actual_count);
+                            }
                         } else {
                             // 没有page
                             // TODO:缺少一个没有page时返回信号的逻辑
@@ -323,7 +332,7 @@ void MemoryManager::start_register_server() {
                 {
                     std::lock_guard<std::mutex> lock(ctx->page_mutex);
                     if (!ctx->held_page_ids.empty()) {
-                        LOGI("Worker %s dead, reclaim %zu pages", ctx->identity.c_str(), ctx->held_page_ids.size());
+                        LOGI("Worker %s dead, reclaim %zu pages, own %zu pages now", ctx->identity.c_str(), ctx->held_page_ids.size(), free_queue.size_approx());
                         std::vector<int> to_ret(ctx->held_page_ids.begin(), ctx->held_page_ids.end());
                         free_queue.enqueue_bulk(to_ret.data(), to_ret.size());
                         ctx->held_page_ids.clear();
