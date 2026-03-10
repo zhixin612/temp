@@ -11,9 +11,9 @@
 #include <deque>
 #include <condition_variable>
 
-#include "include/ipc_utils.h"
-#include "include/utils.h"
-#include "include/worker.h"
+#include "ipc_utils.h"
+#include "utils.h"
+#include "worker.h"
 
 // 任务类型枚举
 enum class GTTaskType {

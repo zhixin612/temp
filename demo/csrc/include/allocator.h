@@ -13,7 +13,7 @@
 #include <vector>
 #include <memory>
 
-#include "include/concurrentqueue.h"
+#include "concurrentqueue.h"
 #include "global_tensor.h"
 #include "worker.h"
 
@@ -23,9 +23,23 @@ struct PtrMeta {
     size_t size;       
     size_t alloc_size; 
     int device;
-    cudaStream_t stream;
-    cudaEvent_t event; 
 };
+
+struct FreeCallbackData {
+    GlobalTensor* global_tensor;
+    void* ptr;
+    std::shared_ptr<std::vector<int>> page_ids;
+};
+
+static void CUDART_CB GC_Callback(void* userData) {
+    FreeCallbackData* data = static_cast<FreeCallbackData*>(userData);
+    
+    // 这里的 free 只有原子操作和队列推送，没有 CUDA API，完美符合 Callback 安全要求
+    data->global_tensor->free(data->ptr, *(data->page_ids));
+    
+    // 清理载体
+    delete data;
+}
 
 class CUDAAllocator {
 public:
@@ -34,8 +48,6 @@ public:
 
     void* malloc(ssize_t size, int device, cudaStream_t stream);
     void free(void* ptr, size_t size, int device, cudaStream_t stream);
-
-    void init_event_pool(int pool_size);
 
 private:
     int device;
@@ -50,19 +62,6 @@ private:
     std::mutex map_mutex;
     std::unordered_map<void*, PtrMeta> page_map;
 
-    moodycamel::ConcurrentQueue<PtrMeta> pending_gc_tasks;    
-
-    moodycamel::ConcurrentQueue<cudaEvent_t> event_pool;
-    cudaEvent_t get_event();
-    void cycle_event(cudaEvent_t event);
-
-    std::atomic<bool> gc_running;
-    std::thread gc_thread;
-
-    void gc_worker_loop(); 
-
-    // 移除 bypass_allocate 声明
-
     inline void check_and_replenish_handles() {
         int available_now = worker.getAvailableHandleCount();
         if (available_now < minimum_retained_handles) {
@@ -73,6 +72,5 @@ private:
 
 void init_global_allocator(const std::string& socket_path, size_t page_size, int device_id, int min_handles = 64, size_t virtual_size = 5ULL * 1024 * 1024 * 1024 * 1024);
 void release_global_allocator();
-void init_global_event_pool(int pool_size);
 
 #endif // CUDA_ALLOCATOR_H

@@ -10,5 +10,4 @@ PYBIND11_MODULE(cuda_memory, m) {
           "Initialize global allocator");
           
     m.def("release_allocator", &release_global_allocator, "Release global allocator");
-    m.def("init_event_pool", &init_global_event_pool, py::arg("pool_size") = 128, "Initialize event pool safely after PyTorch init");
 }

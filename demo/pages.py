@@ -35,14 +35,6 @@ class Allocator:
             print("[Error] Your PyTorch version is too old (<2.0). Please upgrade.")
             raise
 
-    def init_event_pool(self, pool_size=128):
-        print("[Allocator] Ensuring CUDA is initialized before creating Event Pool...")
-        if not torch.cuda.is_initialized():
-            torch.cuda.init()  # 强行拉起 PyTorch 的 Primary Context
-            
-        cuda_memory.init_event_pool(pool_size)
-        print(f"[Allocator] Event Pool initialized with {pool_size} events.")
-
     def __del__(self):
         if hasattr(cuda_memory, 'release_global_allocator'):
             cuda_memory.release_allocator()
@@ -416,8 +408,6 @@ def main():
         print("[Py] Swapping allocator...")
         torch.cuda.memory.change_current_allocator(torch_alloc)
         print("[Py] Success!")
-        
-        my_alloc_wrapper.init_event_pool(128)
         
     except Exception as e:
         print(f"[Error] Initialization failed: {e}")

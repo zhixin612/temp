@@ -22,8 +22,7 @@ CUDAAllocator::CUDAAllocator(
         int min_handles, 
         size_t virtual_size)
     : minimum_retained_handles(min_handles),
-      worker(page_sz, worker_id, physical_device_id), 
-      gc_running(true) { 
+      worker(page_sz, worker_id, physical_device_id){ 
 
     // 获取 PyTorch 当前线程绑定的逻辑设备号
     int logical_device = 0;
@@ -40,35 +39,10 @@ CUDAAllocator::CUDAAllocator(
 
     // 初始化 GlobalTensor 时，传入的也是安全的逻辑 ID
     global_tensor = new GlobalTensor(&worker, worker.getCachedHandles(), this->device, virtual_size);
-
-    gc_thread = std::thread(&CUDAAllocator::gc_worker_loop, this);
 }
 
 CUDAAllocator::~CUDAAllocator() {
-    gc_running.store(false, std::memory_order_release);
-    
-    if (gc_thread.joinable()) gc_thread.join();
-
-    delete global_tensor; // 释放
-
-    cudaEvent_t event;
-    while (event_pool.try_dequeue(event)) {
-        cudaEventDestroy(event);
-    }
-}
-
-cudaEvent_t CUDAAllocator::get_event() {
-    cudaEvent_t event;
-    if (event_pool.try_dequeue(event)) {
-        return event; // 从池子拿
-    }
-    // 不够了临时创建
-    cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
-    return event;
-}
-
-void CUDAAllocator::cycle_event(cudaEvent_t event) {
-    event_pool.enqueue(event); // 用完放回池子
+    delete global_tensor;
 }
 
 void* CUDAAllocator::malloc(ssize_t size, int device, cudaStream_t stream) {
@@ -109,65 +83,16 @@ void CUDAAllocator::free(void* ptr, size_t size, int device, cudaStream_t stream
         } else return;
     }
 
-    // 利用 event 回收，原逻辑保留，但最终触发转移给 GlobalTensor 投递任务
-    meta.event = get_event();
-    meta.stream = stream;
-    cudaEventRecord(meta.event, stream);
-    pending_gc_tasks.enqueue(meta);
-}
-
-void CUDAAllocator::init_event_pool(int pool_size) {
-    for (int i = 0; i < pool_size; ++i) {
-        cudaEvent_t event;
-        // 此时被调用，绝对使用的是 PyTorch 的 Primary Context
-        cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
-        event_pool.enqueue(event);
-    }
-}
-
-void CUDAAllocator::gc_worker_loop() {
-    DRIVER_CHECK(cuCtxSetCurrent(primary_ctx));
-
-    std::unordered_map<cudaStream_t, std::queue<PtrMeta>> local_stream_queues;
-    PtrMeta task;
-
-    while (gc_running.load(std::memory_order_acquire) || pending_gc_tasks.size_approx() > 0) {
-        
-        while (pending_gc_tasks.try_dequeue(task)) {
-            local_stream_queues[task.stream].push(task);
-        }
-
-        bool has_ready_task = false;
-
-        for (auto it = local_stream_queues.begin(); it != local_stream_queues.end(); ) {
-            auto& q = it->second;
-            
-            while (!q.empty()) {
-                cudaError_t status = cudaEventQuery(q.front().event);
-                if (status == cudaSuccess || status != cudaErrorNotReady) {
-                    PtrMeta ready_task = q.front();
-                    q.pop();
-
-                    // 移除对 is_bypass 的判断与 MAP 切分逻辑，直接交由 global_tensor 释放
-                    global_tensor->free(ready_task.ptr, *(ready_task.page_ids));
-
-                    cycle_event(ready_task.event);
-                    has_ready_task = true;
-                } else {
-                    break; 
-                }
-            }
-            
-            if (q.empty()) {
-                it = local_stream_queues.erase(it);
-            } else {
-                ++it;
-            }
-        }
-
-        if (!has_ready_task && pending_gc_tasks.size_approx() == 0) {
-            std::this_thread::yield();
-        }
+    // 核心修改：不再使用 Event，直接在当前 Stream 插入回调
+    FreeCallbackData* cb_data = new FreeCallbackData{global_tensor, meta.ptr, meta.page_ids};
+    
+    // cudaLaunchHostFunc 会将回调压入 Stream 队列，GPU 运算到达此处时异步触发
+    cudaError_t status = cudaLaunchHostFunc(stream, GC_Callback, cb_data);
+    
+    if (unlikely(status != cudaSuccess)) {
+        // 极小概率的回退保护（例如上下文正在销毁）：降级为同步执行
+        global_tensor->free(meta.ptr, *(meta.page_ids));
+        delete cb_data;
     }
 }
 
@@ -214,15 +139,5 @@ void release_global_allocator() {
         delete g_allocator;
         g_allocator = nullptr;
         std::cout << "[Info] Allocator released." << std::endl;
-    }
-}
-
-void init_global_event_pool(int pool_size) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_allocator) {
-        g_allocator->init_event_pool(pool_size);
-        std::cout << "[Info] Event pool initialized with size: " << pool_size << std::endl;
-    } else {
-        std::cerr << "[Error] Cannot init event pool: Allocator not initialized yet." << std::endl;
     }
 }
