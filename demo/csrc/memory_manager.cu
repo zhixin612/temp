@@ -332,9 +332,9 @@ void MemoryManager::start_register_server() {
                 {
                     std::lock_guard<std::mutex> lock(ctx->page_mutex);
                     if (!ctx->held_page_ids.empty()) {
-                        LOGI("Worker %s dead, reclaim %zu pages, own %zu pages now", ctx->identity.c_str(), ctx->held_page_ids.size(), free_queue.size_approx());
                         std::vector<int> to_ret(ctx->held_page_ids.begin(), ctx->held_page_ids.end());
                         free_queue.enqueue_bulk(to_ret.data(), to_ret.size());
+                        LOGI("Worker %s dead, reclaim %zu pages, own %zu pages now", ctx->identity.c_str(), ctx->held_page_ids.size(), free_queue.size_approx());
                         ctx->held_page_ids.clear();
                     }
                 }

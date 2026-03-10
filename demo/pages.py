@@ -1,3 +1,4 @@
+import gc
 import os
 import torch
 import torch.nn as nn
@@ -320,12 +321,12 @@ def test_bypass_allocation_trigger():
     
     huge_tensors = []
     try:
-        # 连续申请 2GB 的巨型张量，必定会耗尽 GlobalTensor 的当前 Block 剩余空间，
+        # 连续申请 10GB 的巨型张量，必定会耗尽 GlobalTensor 的当前 Block 剩余空间，
         # 甚至触发 worker 物理句柄不足，从而走入 bypass_allocate
         for i in range(10): 
-            huge_tensors.append(torch.randn(256, 1024, 1024, 2, device='cuda')) # 每次 ~2GB
+            huge_tensors.append(torch.randn(256, 1024, 1024, 10, device='cuda')) # 每次 ~10GB
             torch.cuda.synchronize()
-            print(f"  Allocated 2GB chunk {i+1}/10")
+            print(f"  Allocated 10GB chunk {i+1}/10")
             
     except RuntimeError as e:
         if "out of memory" in str(e).lower():
@@ -351,12 +352,12 @@ def test_allocation_latency(warmup=10, iterations=100):
     
     # 测试梯度：从极小张量 (触发纯指针偏移) 到超大张量 (触发 Bypass 或大量 Map)
     sizes = [
-        256,                  # 256 B (极小碎片，测 aligned_head 碰撞)
-        1024 * 1024,          # 1 MB (页内分配)
-        2 * 1024 * 1024,      # 2 MB (刚好 1 页)
-        10 * 1024 * 1024,     # 10 MB (跨页连续分配)
-        100 * 1024 * 1024,    # 100 MB 
-        512 * 1024 * 1024,    # 512 MB
+        # 256,                  # 256 B (极小碎片，测 aligned_head 碰撞)
+        # 1024 * 1024,          # 1 MB (页内分配)
+        # 2 * 1024 * 1024,      # 2 MB (刚好 1 页)
+        # 10 * 1024 * 1024,     # 10 MB (跨页连续分配)
+        # 100 * 1024 * 1024,    # 100 MB 
+        # 512 * 1024 * 1024,    # 512 MB
         1024 * 1024 * 1024    # 1 GB
     ]
 
@@ -387,13 +388,13 @@ def test_allocation_latency(warmup=10, iterations=100):
                     
                 del x
                 
-                time.sleep(1)
+                time.sleep(0.1)
                     
             except RuntimeError as e:
                 if "out of memory" in str(e).lower():
                     print(f"{format_size(sz):<12} | {pages:<8} | {'OOM':<12} | {'-':<12} | {'-':<12}")
                     latencies = []
-                    break
+                    exit(0)
                 else:
                     raise e
                     
@@ -432,31 +433,37 @@ def main():
     ]
 
     # 1. 基础大小申请与验证
-    # test_correctness(test_sizes)
+    test_correctness(test_sizes)
     
-    # # 2. PyTorch底层基础算子混合操作
-    # test_mixed_ops()
+    # 2. PyTorch底层基础算子混合操作
+    test_mixed_ops()
     
-    # # 3. 碎片化与跨页合并/切分测试
-    # test_fragmentation(num_steps=100)
+    # 3. 碎片化与跨页合并/切分测试
+    test_fragmentation(num_steps=100)
     
-    # # 4. 神经网络真实 Autograd 生命期测试
-    # test_nn_training(steps=5)
+    # 4. 神经网络真实 Autograd 生命期测试
+    test_nn_training(steps=5)
 
-    # # 5. 多 CUDA 流并发竞争测试
-    # test_multi_stream_concurrency()
+    # 5. 多 CUDA 流并发竞争测试
+    test_multi_stream_concurrency()
     
-    # # 6. 万级极限碎片化测试
-    # test_extreme_fragmentation(steps=10000)
+    # 6. 万级极限碎片化测试
+    test_extreme_fragmentation(steps=10000)
     
-    # # 7. LLM Transformer 内存模式测试
-    # test_transformer_workload(steps=10)
+    # 7. LLM Transformer 内存模式测试
+    test_transformer_workload(steps=10)
     
-    # # 8. 强制触发 Bypass 与 OOM 兜底测试
+    # 8. 强制触发 Bypass 与 OOM 兜底测试
     test_bypass_allocation_trigger()
 
+    time.sleep(100)
+
     # 9. 性能延迟基准测试
-    test_allocation_latency(warmup=10, iterations=30)
+    test_allocation_latency(warmup=0, iterations=300)
+
+    time.sleep(1000)
+    
 
 if __name__ == "__main__":
     main()
+    

@@ -77,3 +77,16 @@ void check(T result, char const *const func, const char *const file, int const l
     } while (0)
 
 #endif
+
+#define LOOP_SAFE_CALL(stmt) do { \
+    CUresult _res = (stmt); \
+    if (_res == CUDA_ERROR_DEINITIALIZED) { \
+        return; /* 遇到销毁直接安全让线程退出，残局交给 OS */ \
+    } \
+    if (_res != CUDA_SUCCESS) { \
+        const char* _err_name = nullptr; \
+        cuGetErrorName(_res, &_err_name); \
+        fprintf(stderr, "[ERROR] Background Thread Driver Error: %s\n", _err_name ? _err_name : "UNKNOWN"); \
+        return; \
+    } \
+} while(0)

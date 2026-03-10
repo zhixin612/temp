@@ -25,6 +25,9 @@ CUDAAllocator::CUDAAllocator(
       worker(page_sz, worker_id, physical_device_id), 
       gc_running(true) { 
     
+    gt = 0;
+    bypass = 0;
+
     // 获取 PyTorch 当前线程绑定的逻辑设备号
     int logical_device = 0;
     cudaGetDevice(&logical_device);
@@ -42,14 +45,12 @@ CUDAAllocator::CUDAAllocator(
     global_tensor = new GlobalTensor(&worker, worker.getCachedHandles(), this->device, virtual_size);
 
     gc_thread = std::thread(&CUDAAllocator::gc_worker_loop, this);
-    mmu_thread = std::thread(&CUDAAllocator::mmu_worker_loop, this);
 }
 
 CUDAAllocator::~CUDAAllocator() {
     gc_running.store(false, std::memory_order_release);
     
     if (gc_thread.joinable()) gc_thread.join();
-    if (mmu_thread.joinable()) mmu_thread.join();
 
     delete global_tensor; // 释放
 
@@ -85,7 +86,8 @@ void* CUDAAllocator::malloc(ssize_t size, int device, cudaStream_t stream) {
     check_and_replenish_handles();
 
     if (ptr) {
-        // LOGI("malloc from global tensor");
+        // gt++;
+        // LOGI("gt count %zu, bypass count %zu", gt, bypass);
         std::lock_guard<std::mutex> map_lock(map_mutex);
         PtrMeta& meta = page_map[ptr];
         meta.ptr = ptr;
@@ -96,7 +98,8 @@ void* CUDAAllocator::malloc(ssize_t size, int device, cudaStream_t stream) {
         // 将引用计数覆盖的页记录到 meta 中
         meta.page_ids = std::make_shared<std::vector<int>>(std::move(alloc_page_ids));
     } else {
-        // LOGI("malloc from bypass");
+        // bypass++;
+        // LOGI("gt count %zu, bypass count %zu", gt, bypass);
         size_t page_sz = worker.getPageSize();
         int num_pages = (size + page_sz - 1) / page_sz;
         ptr = bypass_allocate(size, num_pages, device, stream);
@@ -189,32 +192,20 @@ void* CUDAAllocator::bypass_allocate(size_t size, int num_pages, int device, cud
 
 void CUDAAllocator::free(void* ptr, size_t size, int device, cudaStream_t stream) {
     if (!ptr) return;
-
     PtrMeta meta;
-
     {
         std::lock_guard<std::mutex> map_lock(map_mutex);
         auto it = page_map.find(ptr);
         if (it != page_map.end()) {
             meta = it->second;
             page_map.erase(it);
-        } else {
-            LOGW("Failed to find metadata for ptr: %p during free (size: %zu, device: %d), it should not happen", ptr, size, device);
-            return;
-        }
+        } else return;
     }
 
-    if (meta.alloc_size == 0) {
-        LOGW("Invalid alloc_size 0 in metadata for ptr: %p during free (requested size: %zu, device: %d), it should not happen", ptr, size, device);
-        return;
-    }
-
-    // 从池子里无锁拿一个 event
+    // 利用 event 回收，原逻辑保留，但最终触发转移给 GlobalTensor 投递任务
     meta.event = get_event();
     meta.stream = stream;
-
     cudaEventRecord(meta.event, stream);
-
     pending_gc_tasks.enqueue(meta);
 }
 
@@ -251,16 +242,37 @@ void CUDAAllocator::gc_worker_loop() {
                     q.pop();
 
                     if (ready_task.is_bypass) {
-                        UnmapJob job;
-                        job.v_addr = (CUdeviceptr)ready_task.ptr;
-                        job.capacity = ready_task.alloc_size;
-                        job.mapped_tail = ready_task.alloc_size;
-                        job.mapped_page_ids = *(ready_task.page_ids);
-                        job.current_idx = 0;
-                        job.is_bypass = true;
-                        pending_unmap_jobs.enqueue(job);
+                        // 1. 生成最低优先级 UNMAP 任务，解绑 Bypass 地址
+                        GTTask unmap_task;
+                        unmap_task.type = GTTaskType::UNMAP;
+                        unmap_task.is_bypass = true;
+                        unmap_task.v_addr = (CUdeviceptr)ready_task.ptr;
+                        unmap_task.capacity = ready_task.alloc_size;
+                        // Bypass 的 unmap_task 也是天然携带 current_idx = 0 开始单步解绑的，不需要在这里切
+                        global_tensor->submit_task(unmap_task);
+
+                        // 2. 核心补给：在生产端直接切分为最大 64 页的多个 MAP 任务
+                        const size_t MAX_MAP_BATCH = global_tensor->get_MAX_MAP_BATCH();
+                        auto& all_page_ids = *(ready_task.page_ids);
+                        size_t total_pages = all_page_ids.size();
+                        
+                        global_tensor->add_pending_map_pages(total_pages);
+
+                        for (size_t i = 0; i < total_pages; i += MAX_MAP_BATCH) {
+                            size_t chunk_size = std::min(MAX_MAP_BATCH, total_pages - i);
+                            
+                            GTTask map_task;
+                            map_task.type = GTTaskType::MAP;
+                            // 直接利用迭代器切片构造 Vector
+                            map_task.page_ids = std::vector<int>(
+                                all_page_ids.begin() + i, 
+                                all_page_ids.begin() + i + chunk_size
+                            );
+                            
+                            global_tensor->submit_task(map_task);
+                        }
                     } else {
-                        // 携带 page_ids 参数交由 global_tensor 逐页递减引用计数
+                        // LOGI("free %zu pages", ready_task.page_ids->size());
                         global_tensor->free(ready_task.ptr, *(ready_task.page_ids));
                     }
 
@@ -279,76 +291,6 @@ void CUDAAllocator::gc_worker_loop() {
         }
 
         if (!has_ready_task && pending_gc_tasks.size_approx() == 0) {
-            std::this_thread::yield();
-        }
-    }
-}
-
-void CUDAAllocator::mmu_worker_loop() {
-    DRIVER_CHECK(cuCtxSetCurrent(primary_ctx));
-
-    size_t page_sz = worker.getPageSize();
-    const size_t BULK_MAP_SIZE = 64;
-    int map_batch[BULK_MAP_SIZE];
-
-    std::queue<UnmapJob> local_unmap_queue;
-
-    while (gc_running.load(std::memory_order_acquire) || 
-           pending_unmap_jobs.size_approx() > 0 || 
-           pending_map_tasks.size_approx() > 0 ||
-           global_tensor->has_dead_tensors_approx() ||
-           !local_unmap_queue.empty()) {
-        
-        UnmapJob new_job;
-        while (pending_unmap_jobs.try_dequeue(new_job) || global_tensor->extract_unmap_job(new_job)) {
-            if (!new_job.mapped_page_ids.empty()) {
-                std::vector<int> bulk_ids(new_job.mapped_page_ids.begin(), new_job.mapped_page_ids.end());
-                pending_map_tasks.enqueue_bulk(bulk_ids.data(), bulk_ids.size());
-                new_job.mapped_page_ids.clear();
-            }
-            local_unmap_queue.push(new_job);
-        }
-
-        size_t map_count = pending_map_tasks.try_dequeue_bulk(map_batch, BULK_MAP_SIZE);
-        if (map_count > 0) {
-            global_tensor->map_pages_to_tail(map_batch, map_count);
-            continue; 
-        }
-
-        if (!local_unmap_queue.empty()) {
-            auto& u_job = local_unmap_queue.front();
-            
-            // 1. 先处理物理页解绑
-            if (u_job.current_idx < u_job.mapped_tail / page_sz) {
-                CUdeviceptr target_addr = u_job.v_addr + u_job.current_idx * page_sz;
-                
-                CUresult res = cuMemUnmap(target_addr, page_sz);
-                if (res != CUDA_SUCCESS) {
-                    if (res == CUDA_ERROR_DEINITIALIZED) {
-                        break; // CUDA已析构，直接安全退出，交给OS回收
-                    }
-                    // 此时逻辑已严密，任何 NOT_MAPPED 都是真正的致命 Bug，绝不屏蔽
-                    const char* err_name = nullptr;
-                    cuGetErrorName(res, &err_name);
-                    LOGW("cuMemUnmap failed! res: %d (%s), target_addr: 0x%llx, page_sz: %zu", 
-                         (int)res, err_name ? err_name : "UNKNOWN_ERROR", 
-                         (unsigned long long)target_addr, page_sz);
-                }
-                u_job.current_idx++;
-            } else {
-                // 2. 物理页解绑完毕，判断是否需要释放整块虚拟地址
-                if (u_job.capacity > 0) {
-                    CUresult res = cuMemAddressFree(u_job.v_addr, u_job.capacity);
-                    if (res != CUDA_SUCCESS) {
-                        if (res != CUDA_ERROR_DEINITIALIZED) {
-                             LOGW("cuMemAddressFree failed with res: %d", (int)res);
-                        }
-                        break; // 同样，如果析构了也直接退出
-                    }
-                }
-                local_unmap_queue.pop();
-            }
-        } else {
             std::this_thread::yield();
         }
     }

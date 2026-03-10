@@ -37,6 +37,8 @@ public:
 
     void init_event_pool(int pool_size);
 
+    size_t gt, bypass;
+
 private:
     int device;
     int minimum_retained_handles; 
@@ -51,10 +53,6 @@ private:
     std::unordered_map<void*, PtrMeta> page_map;
 
     moodycamel::ConcurrentQueue<PtrMeta> pending_gc_tasks;    
-    
-    // 修改为 UnmapJob 的无锁队列
-    moodycamel::ConcurrentQueue<UnmapJob> pending_unmap_jobs; 
-    moodycamel::ConcurrentQueue<int> pending_map_tasks;   
 
     moodycamel::ConcurrentQueue<cudaEvent_t> event_pool;
     cudaEvent_t get_event();
@@ -62,10 +60,8 @@ private:
 
     std::atomic<bool> gc_running;
     std::thread gc_thread;
-    std::thread mmu_thread; 
 
     void gc_worker_loop(); 
-    void mmu_worker_loop(); 
 
     void* bypass_allocate(size_t size, int num_pages, int device, cudaStream_t stream);
 
