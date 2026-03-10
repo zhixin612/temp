@@ -97,20 +97,15 @@ public:
 
     bool pop_highest(GTTask& task) {
         if (switch_q.pop_front(task)) return true;
-        if (!tensor_full_mapped && map_q.pop_front(task)) return true;
+        if (map_q.pop_front(task)) return true;
         if (unmap_free_q.pop_front(task)) return true;
         return false;
-    }
-
-    void set_full(bool op) {
-        tensor_full_mapped = op;
     }
 
 private:
     SpinlockQueue switch_q;
     SpinlockQueue map_q;
     SpinlockQueue unmap_free_q;
-    bool tensor_full_mapped;
 };
 
 struct TensorMeta {

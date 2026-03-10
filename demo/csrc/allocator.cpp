@@ -242,16 +242,7 @@ void CUDAAllocator::gc_worker_loop() {
                     q.pop();
 
                     if (ready_task.is_bypass) {
-                        // 1. 生成最低优先级 UNMAP 任务，解绑 Bypass 地址
-                        GTTask unmap_task;
-                        unmap_task.type = GTTaskType::UNMAP;
-                        unmap_task.is_bypass = true;
-                        unmap_task.v_addr = (CUdeviceptr)ready_task.ptr;
-                        unmap_task.capacity = ready_task.alloc_size;
-                        // Bypass 的 unmap_task 也是天然携带 current_idx = 0 开始单步解绑的，不需要在这里切
-                        global_tensor->submit_task(unmap_task);
-
-                        // 2. 核心补给：在生产端直接切分为最大 64 页的多个 MAP 任务
+                        // 在生产端直接切分为最大 64 页的多个 MAP 任务
                         const size_t MAX_MAP_BATCH = global_tensor->get_MAX_MAP_BATCH();
                         auto& all_page_ids = *(ready_task.page_ids);
                         size_t total_pages = all_page_ids.size();
@@ -271,6 +262,18 @@ void CUDAAllocator::gc_worker_loop() {
                             
                             global_tensor->submit_task(map_task);
                         }
+
+                        // 生成最低优先级 UNMAP 任务，解绑 Bypass 地址
+                        GTTask unmap_task;
+                        unmap_task.type = GTTaskType::UNMAP;
+                        unmap_task.is_bypass = true;
+                        unmap_task.v_addr = (CUdeviceptr)ready_task.ptr;
+                        unmap_task.capacity = ready_task.alloc_size;
+                        // Bypass 的 unmap_task 也是天然携带 current_idx = 0 开始单步解绑的，不需要在这里切
+                        global_tensor->submit_task(unmap_task);
+
+                        
+                        
                     } else {
                         // LOGI("free %zu pages", ready_task.page_ids->size());
                         global_tensor->free(ready_task.ptr, *(ready_task.page_ids));

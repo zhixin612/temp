@@ -25,7 +25,6 @@ GlobalTensor::GlobalTensor(Worker* w,
     tensors.push_back(tensor);
     current_tensor = tensor;
 
-    task_queue.set_full(false);
     worker_fetch.store(0);
 
     worker_thread = std::thread(&GlobalTensor::gt_worker_loop, this);
@@ -260,16 +259,7 @@ void GlobalTensor::free(void* ptr, const std::vector<int>& page_ids) {
     }
 
     if (!pages_to_recycle.empty()) {
-        // 1. 生成最低优先级 UNMAP 任务，解绑旧地址
-        // 后台已经是严格的 pop_back 单步执行，这里不需要切分，直接整体提交
-        GTTask unmap_task;
-        unmap_task.type = GTTaskType::UNMAP;
-        unmap_task.tensor = target_tensor;
-        unmap_task.unmap_indices = std::move(unmap_indices);
-        submit_task(unmap_task); 
-
-        // 2. 生成中优先级 MAP 任务，补贴给全局存量池，完全闭环！
-        // 【核心修正】：在生产端统一执行 64 页上限的切分
+        //  生成中优先级 MAP 任务，补贴给全局存量池
         size_t total_pages = pages_to_recycle.size();
         
         // 全局余量一次性加够，减少原子操作开销
@@ -288,6 +278,14 @@ void GlobalTensor::free(void* ptr, const std::vector<int>& page_ids) {
             
             submit_task(map_task);
         }
+
+        // 生成最低优先级 UNMAP 任务，解绑旧地址
+        // 后台已经是严格的 pop_back 单步执行，这里不需要切分，直接整体提交
+        GTTask unmap_task;
+        unmap_task.type = GTTaskType::UNMAP;
+        unmap_task.tensor = target_tensor;
+        unmap_task.unmap_indices = std::move(unmap_indices);
+        submit_task(unmap_task); 
     }
 
     target_tensor->active_allocations.fetch_sub(1, std::memory_order_acq_rel);
@@ -329,9 +327,17 @@ void GlobalTensor::gt_worker_loop() {
         }
 
         if (task.type == GTTaskType::SWITCH_TENSOR) {
-            auto new_tensor = std::make_shared<TensorMeta>(virtual_size, page_sz);
-            DRIVER_CHECK(cuMemAddressReserve(&new_tensor->v_addr, virtual_size, 0, 0, 0));
+            auto it = std::find(tensors.begin(), tensors.end(), current_tensor);
+            std::shared_ptr<TensorMeta> new_tensor;
+            if (std::next(it) == tensors.end()) {
+                new_tensor = std::make_shared<TensorMeta>(virtual_size, page_sz);
+                DRIVER_CHECK(cuMemAddressReserve(&new_tensor->v_addr, virtual_size, 0, 0, 0));
+                tensors.push_back(new_tensor);
+            } else {
+                new_tensor = *std::next(it);
+            }
             
+            // 清理旧tensor上的句柄
             {
                 std::lock_guard<std::mutex> lock(gt_mutex);
                 current_tensor->is_active = false;
@@ -377,18 +383,17 @@ void GlobalTensor::gt_worker_loop() {
                     free_task.tensor = current_tensor;
                     submit_task(free_task);
                 }
-                tensors.push_back(new_tensor);
             }
 
+            // 更新tensor，并唤醒
             {
                 std::lock_guard<std::mutex> cv_lock(switch_cv_mutex);
                 current_tensor = new_tensor;
             }
-            task_queue.set_full(false);
             switch_cv.notify_all();
 
         } else if (task.type == GTTaskType::MAP) {
-            auto t = current_tensor; 
+            auto t = tensors.back(); 
             size_t current_tail = t->tail.load(std::memory_order_relaxed);
             size_t num_pages = task.page_ids.size();
             
@@ -396,10 +401,11 @@ void GlobalTensor::gt_worker_loop() {
             size_t allowed_pages = (t->capacity - current_tail) / page_sz;
             
             if (allowed_pages == 0) {
-                // 当前 Tensor 已完全塞满，退回 MAP 任务，等待 SWITCH_TENSOR 执行
+                // 当前 Tensor 已完全塞满，抢占锁，创建一个新tensor，并在新tensor上继续执行MAP
                 task_queue.requeue_map(task);
-                task_queue.set_full(true);
-                std::this_thread::yield();
+                auto new_tensor = std::make_shared<TensorMeta>(virtual_size, page_sz);
+                DRIVER_CHECK(cuMemAddressReserve(&new_tensor->v_addr, virtual_size, 0, 0, 0));
+                tensors.push_back(new_tensor);
                 continue;
             }
 

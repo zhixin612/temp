@@ -345,7 +345,7 @@ def test_bypass_allocation_trigger():
 # =====================================================================
 # 核心测试套件 9: 张量分配延迟性能基准测试 (Latency Benchmark)
 # =====================================================================
-def test_allocation_latency(warmup=10, iterations=100):
+def test_allocation_latency(warmup=10, iterations=100, gap=0.1):
     print("\n" + "="*80)
     print(f">>> Phase 9: Allocation Latency Benchmark ({warmup} warmups, {iterations} iters) <<<")
     print("="*80)
@@ -357,7 +357,7 @@ def test_allocation_latency(warmup=10, iterations=100):
         # 2 * 1024 * 1024,      # 2 MB (刚好 1 页)
         # 10 * 1024 * 1024,     # 10 MB (跨页连续分配)
         # 100 * 1024 * 1024,    # 100 MB 
-        # 512 * 1024 * 1024,    # 512 MB
+        512 * 1024 * 1024,    # 512 MB
         1024 * 1024 * 1024    # 1 GB
     ]
 
@@ -388,7 +388,7 @@ def test_allocation_latency(warmup=10, iterations=100):
                     
                 del x
                 
-                time.sleep(0.1)
+                time.sleep(gap)
                     
             except RuntimeError as e:
                 if "out of memory" in str(e).lower():
@@ -456,12 +456,12 @@ def main():
     # 8. 强制触发 Bypass 与 OOM 兜底测试
     test_bypass_allocation_trigger()
 
-    time.sleep(100)
+    time.sleep(30)
 
     # 9. 性能延迟基准测试
-    test_allocation_latency(warmup=0, iterations=300)
+    test_allocation_latency(warmup=0, iterations=300, gap=1)
 
-    time.sleep(1000)
+    # time.sleep(100)
     
 
 if __name__ == "__main__":
