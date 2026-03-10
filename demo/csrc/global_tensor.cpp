@@ -327,19 +327,21 @@ void GlobalTensor::gt_worker_loop() {
         }
 
         if (task.type == GTTaskType::SWITCH_TENSOR) {
-            auto it = std::find(tensors.begin(), tensors.end(), current_tensor);
             std::shared_ptr<TensorMeta> new_tensor;
-            if (std::next(it) == tensors.end()) {
-                new_tensor = std::make_shared<TensorMeta>(virtual_size, page_sz);
-                DRIVER_CHECK(cuMemAddressReserve(&new_tensor->v_addr, virtual_size, 0, 0, 0));
-                tensors.push_back(new_tensor);
-            } else {
-                new_tensor = *std::next(it);
-            }
-            
-            // 清理旧tensor上的句柄
             {
+                // 检测并创建新tensor
                 std::lock_guard<std::mutex> lock(gt_mutex);
+                auto it = std::find(tensors.begin(), tensors.end(), current_tensor);
+                
+                if (std::next(it) == tensors.end()) {
+                    new_tensor = std::make_shared<TensorMeta>(virtual_size, page_sz);
+                    DRIVER_CHECK(cuMemAddressReserve(&new_tensor->v_addr, virtual_size, 0, 0, 0));
+                    tensors.push_back(new_tensor);
+                } else {
+                    new_tensor = *std::next(it);
+                }
+
+                // 清理旧tensor上的句柄
                 current_tensor->is_active = false;
                 size_t final_mapped_pages = current_tensor->tail.load(std::memory_order_relaxed) / page_sz;
                 std::vector<int> pages_to_recycle;
@@ -405,7 +407,10 @@ void GlobalTensor::gt_worker_loop() {
                 task_queue.requeue_map(task);
                 auto new_tensor = std::make_shared<TensorMeta>(virtual_size, page_sz);
                 DRIVER_CHECK(cuMemAddressReserve(&new_tensor->v_addr, virtual_size, 0, 0, 0));
-                tensors.push_back(new_tensor);
+                {
+                    std::lock_guard<std::mutex> lock(gt_mutex);
+                    tensors.push_back(new_tensor);
+                }
                 continue;
             }
 

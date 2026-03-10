@@ -461,7 +461,7 @@ def main():
     # 9. 性能延迟基准测试
     test_allocation_latency(warmup=0, iterations=300, gap=1)
 
-    # time.sleep(100)
+    time.sleep(100)
     
 
 if __name__ == "__main__":
