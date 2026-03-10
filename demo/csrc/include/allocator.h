@@ -1,3 +1,4 @@
+// allocator.h
 #ifndef CUDA_ALLOCATOR_H
 #define CUDA_ALLOCATOR_H
 
@@ -19,7 +20,6 @@
 struct PtrMeta {
     void* ptr;
     std::shared_ptr<std::vector<int>> page_ids;
-    bool is_bypass;
     size_t size;       
     size_t alloc_size; 
     int device;
@@ -36,8 +36,6 @@ public:
     void free(void* ptr, size_t size, int device, cudaStream_t stream);
 
     void init_event_pool(int pool_size);
-
-    size_t gt, bypass;
 
 private:
     int device;
@@ -63,7 +61,7 @@ private:
 
     void gc_worker_loop(); 
 
-    void* bypass_allocate(size_t size, int num_pages, int device, cudaStream_t stream);
+    // 移除 bypass_allocate 声明
 
     inline void check_and_replenish_handles() {
         int available_now = worker.getAvailableHandleCount();

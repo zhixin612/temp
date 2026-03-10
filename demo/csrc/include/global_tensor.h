@@ -30,15 +30,11 @@ struct GTTask {
     GTTaskType type;
     
     std::shared_ptr<TensorMeta> tensor; // 仅对 UNMAP 和 ADDRESS_FREE 有意义
-    bool is_bypass = false;
 
     std::vector<int> page_ids; // MAP 和 UNMAP 共享的载体
     
     // UNMAP / FREE 负载
-    CUdeviceptr v_addr = 0;
-    size_t capacity = 0;
     std::vector<size_t> unmap_indices; 
-    size_t current_idx = 0;
 };
 
 // 独立的无锁单向队列（自旋锁保护，纳秒级开销）

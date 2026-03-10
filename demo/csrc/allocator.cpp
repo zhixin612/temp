@@ -24,9 +24,6 @@ CUDAAllocator::CUDAAllocator(
     : minimum_retained_handles(min_handles),
       worker(page_sz, worker_id, physical_device_id), 
       gc_running(true) { 
-    
-    gt = 0;
-    bypass = 0;
 
     // 获取 PyTorch 当前线程绑定的逻辑设备号
     int logical_device = 0;
@@ -75,123 +72,33 @@ void CUDAAllocator::cycle_event(cudaEvent_t event) {
 }
 
 void* CUDAAllocator::malloc(ssize_t size, int device, cudaStream_t stream) {
-    if (size <= 0) return nullptr;
+    if (unlikely(size <= 0)) return nullptr;
     std::lock_guard<std::mutex> lock(malloc_mutex);
     void* ptr = nullptr;
     
     std::vector<int> alloc_page_ids;
-    // 传入 alloc_page_ids 承载关联的物理页
     ptr = global_tensor->malloc(size, stream, alloc_page_ids);
 
     check_and_replenish_handles();
 
-    if (ptr) {
-        // gt++;
-        // LOGI("gt count %zu, bypass count %zu", gt, bypass);
+    if (likely(ptr)) {
         std::lock_guard<std::mutex> map_lock(map_mutex);
         PtrMeta& meta = page_map[ptr];
         meta.ptr = ptr;
-        meta.is_bypass = false; 
         meta.size = size;
         meta.alloc_size = size; 
         meta.device = device;
-        // 将引用计数覆盖的页记录到 meta 中
         meta.page_ids = std::make_shared<std::vector<int>>(std::move(alloc_page_ids));
     } else {
-        // bypass++;
-        // LOGI("gt count %zu, bypass count %zu", gt, bypass);
-        size_t page_sz = worker.getPageSize();
-        int num_pages = (size + page_sz - 1) / page_sz;
-        ptr = bypass_allocate(size, num_pages, device, stream);
+        // 如果 global_tensor 内部的自旋等待都宣告失败并返回了 nullptr，则直接抛出 OOM
+        throw std::runtime_error("CUDA Out Of Memory: Failed to get enough physical pages from Manager.");
     }
 
     return ptr;
 }
 
-// bypass_allocate只有在本地张量不够，且本地句柄不足时才会执行
-void* CUDAAllocator::bypass_allocate(size_t size, int num_pages, int device, cudaStream_t stream) {
-    size_t page_sz = worker.getPageSize();
-    size_t alloc_size = num_pages * page_sz;
-
-    // 1. 保留虚拟地址
-    CUdeviceptr v_ptr = 0;
-    DRIVER_CHECK(cuMemAddressReserve(&v_ptr, alloc_size, 0, 0, 0));
-    void* final_ptr = (void*)v_ptr;
-
-    auto shared_page_ids = std::make_shared<std::vector<int>>(num_pages);
-
-    // 2. 向 worker 请求并同步映射物理页
-    worker.requestPages(num_pages);
-    int remaining = num_pages;
-    int current_offset = 0;
-    int* base_dest_ptr = &((*shared_page_ids)[0]); // 记录起始写入位置
-
-    // 设置最大自旋次数阈值
-    const int MAX_SPIN_RETRIES = 1000000; 
-    int spin_count = 0;
-
-    while (remaining > 0) {
-        size_t batch_size = worker.tryGetHandles(remaining, base_dest_ptr + current_offset);
-        
-        if (batch_size > 0) {
-            remaining -= batch_size;
-            current_offset += batch_size;
-            spin_count = 0; 
-        } else {
-            spin_count++;
-            if (spin_count % 1000 == 0) {
-                std::this_thread::yield(); // 出让 CPU 时间片给通信线程
-            } else {
-                CPU_PAUSE();
-            }
-            if (spin_count >= MAX_SPIN_RETRIES) {
-                if (current_offset > 0) {
-                    shared_page_ids->resize(current_offset); 
-                    worker.recycleHandleIds(*shared_page_ids);
-                }
-                throw std::runtime_error("CUDA Out Of Memory: Failed to get enough physical pages from Manager.");
-            }
-        }
-    }
-
-    // 统一进行内存映射
-    // 此时所有需要的 id 已经全部在 (*shared_page_ids) 中了
-    for (int i = 0; i < num_pages; ++i) {
-        int id = (*shared_page_ids)[i];
-        DRIVER_CHECK(cuMemMap(
-            v_ptr + (i * page_sz), 
-            page_sz, 
-            0, 
-            worker.getHandleById(id), 
-            0
-        ));
-    }
-
-    // 3. 设置读写权限
-    CUmemAccessDesc accessDesc = {};
-    accessDesc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    accessDesc.location.id = device;
-    accessDesc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    DRIVER_CHECK(cuMemSetAccess(v_ptr, alloc_size, &accessDesc, 1));
-
-    // 4. 注册元数据
-    {
-        std::lock_guard<std::mutex> map_lock(map_mutex);
-        PtrMeta& meta = page_map[final_ptr];
-        meta.ptr = final_ptr;
-        meta.is_bypass = true;
-        meta.page_ids = shared_page_ids;
-        meta.device = device;
-        meta.alloc_size = alloc_size;
-        meta.size = size;
-    }
-
-    // 返回给 PyTorch 时，内存已物理就绪， Stream 可直接安全使用
-    return final_ptr;
-}
-
 void CUDAAllocator::free(void* ptr, size_t size, int device, cudaStream_t stream) {
-    if (!ptr) return;
+    if (unlikely(!ptr)) return;
     PtrMeta meta;
     {
         std::lock_guard<std::mutex> map_lock(map_mutex);
@@ -241,43 +148,8 @@ void CUDAAllocator::gc_worker_loop() {
                     PtrMeta ready_task = q.front();
                     q.pop();
 
-                    if (ready_task.is_bypass) {
-                        // 在生产端直接切分为最大 64 页的多个 MAP 任务
-                        const size_t MAX_MAP_BATCH = global_tensor->get_MAX_MAP_BATCH();
-                        auto& all_page_ids = *(ready_task.page_ids);
-                        size_t total_pages = all_page_ids.size();
-                        
-                        global_tensor->add_pending_map_pages(total_pages);
-
-                        for (size_t i = 0; i < total_pages; i += MAX_MAP_BATCH) {
-                            size_t chunk_size = std::min(MAX_MAP_BATCH, total_pages - i);
-                            
-                            GTTask map_task;
-                            map_task.type = GTTaskType::MAP;
-                            // 直接利用迭代器切片构造 Vector
-                            map_task.page_ids = std::vector<int>(
-                                all_page_ids.begin() + i, 
-                                all_page_ids.begin() + i + chunk_size
-                            );
-                            
-                            global_tensor->submit_task(map_task);
-                        }
-
-                        // 生成最低优先级 UNMAP 任务，解绑 Bypass 地址
-                        GTTask unmap_task;
-                        unmap_task.type = GTTaskType::UNMAP;
-                        unmap_task.is_bypass = true;
-                        unmap_task.v_addr = (CUdeviceptr)ready_task.ptr;
-                        unmap_task.capacity = ready_task.alloc_size;
-                        // Bypass 的 unmap_task 也是天然携带 current_idx = 0 开始单步解绑的，不需要在这里切
-                        global_tensor->submit_task(unmap_task);
-
-                        
-                        
-                    } else {
-                        // LOGI("free %zu pages", ready_task.page_ids->size());
-                        global_tensor->free(ready_task.ptr, *(ready_task.page_ids));
-                    }
+                    // 移除对 is_bypass 的判断与 MAP 切分逻辑，直接交由 global_tensor 释放
+                    global_tensor->free(ready_task.ptr, *(ready_task.page_ids));
 
                     cycle_event(ready_task.event);
                     has_ready_task = true;
