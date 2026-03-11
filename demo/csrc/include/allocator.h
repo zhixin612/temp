@@ -43,7 +43,7 @@ static void CUDART_CB GC_Callback(void* userData) {
 
 class CUDAAllocator {
 public:
-    CUDAAllocator(const std::string& worker_id, size_t page_sz, int device_id, int min_handles = 64, size_t virtual_size = 5ULL * 1024 * 1024 * 1024 * 1024);
+    CUDAAllocator(const std::string& worker_id, size_t page_sz, int device_id, size_t virtual_size = 256ULL * 1024 * 1024 * 1024);
     ~CUDAAllocator();
 
     void* malloc(ssize_t size, int device, cudaStream_t stream);
@@ -72,7 +72,7 @@ private:
     std::unordered_map<void*, PtrMeta> page_map;
 };
 
-void init_allocator(const std::string& socket_path, size_t page_size, int device_id, int min_handles = 64, size_t virtual_size = 5ULL * 1024 * 1024 * 1024 * 1024);
+void init_allocator(const std::string& socket_path, size_t page_size, int device_id, size_t virtual_size = 5ULL * 1024 * 1024 * 1024 * 1024);
 void release_allocator();
 
 std::vector<std::pair<int, uint64_t>> get_allocator_handles_and_ids(int count);
