@@ -3,14 +3,11 @@
 #include <mutex>
 #include <thread>
 #include <vector>
-#include <pybind11/pybind11.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <future>
 #include <chrono>
 #include "include/utils.h"
-
-namespace py = pybind11;
 
 static CUDAAllocator* g_allocator = nullptr;
 static std::mutex g_mutex;
@@ -83,6 +80,9 @@ void CUDAAllocator::free(void* ptr, size_t size, int device, cudaStream_t stream
         } else return;
     }
 
+    // for test, isolate cudaLaunchHostFunc to test cuMem APIs
+    // global_tensor->free(meta.ptr, *(meta.page_ids));
+
     // 核心修改：不再使用 Event，直接在当前 Stream 插入回调
     FreeCallbackData* cb_data = new FreeCallbackData{global_tensor, meta.ptr, meta.page_ids};
     
@@ -123,7 +123,7 @@ void my_free(void* ptr, ssize_t size, int device, cudaStream_t stream) {
 // === Pybind11 模块定义 ===
 // ==========================================
 
-void init_global_allocator(const std::string& worker_id, size_t page_size, int device_id, int min_handles, size_t virtual_size) {
+void init_allocator(const std::string& worker_id, size_t page_size, int device_id, int min_handles, size_t virtual_size) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_allocator == nullptr) {
         g_allocator = new CUDAAllocator(worker_id, page_size, device_id, min_handles, virtual_size);
@@ -133,7 +133,7 @@ void init_global_allocator(const std::string& worker_id, size_t page_size, int d
     }
 }
 
-void release_global_allocator() {
+void release_allocator() {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_allocator) {
         delete g_allocator;
@@ -141,3 +141,69 @@ void release_global_allocator() {
         std::cout << "[Info] Allocator released." << std::endl;
     }
 }
+
+
+#ifdef ALLOCATOR_TEST_MAIN
+int main() {
+    // ---------------------------------------------------------
+    // 1. 配置初始化参数
+    // ---------------------------------------------------------
+    std::string worker_id = "test_worker_1";
+    size_t page_size = 2ULL * 1024 * 1024; // 2MB
+    int device_id = 7;                     
+    int min_handles = 64;                  
+    size_t virtual_size = 256ULL * 1024 * 1024 * 1024; // 5TB 虚拟内存空间
+
+    std::cout << "[Main] Initializing allocator..." << std::endl;
+    init_allocator(worker_id, page_size, device_id, min_handles, virtual_size);
+
+    // ---------------------------------------------------------
+    // 2. 准备分配参数
+    // ---------------------------------------------------------
+    ssize_t alloc_size_10gb = 10LL * 1024 * 1024 * 1024; 
+    cudaStream_t stream = 0; // 默认流
+
+    // ---------------------------------------------------------
+    // 3. 执行 10 次：分配 -> 立即释放 -> 休眠 0.5s
+    // ---------------------------------------------------------
+    for (int i = 0; i < 10; ++i) {
+        std::cout << "[Main] Iteration " << i + 1 << "/10: Allocating 10GB..." << std::flush;
+        
+        try {
+            // 分配内存
+            void* ptr = my_malloc(alloc_size_10gb, device_id, stream);
+            
+            if (ptr != nullptr) {
+                std::cout << " Success! Ptr: " << ptr << std::endl;
+                
+                // 立即释放内存
+                std::cout << "       -> Freeing immediately..." << std::flush;
+                my_free(ptr, alloc_size_10gb, device_id, stream);
+                
+                std::cout << " Done." << std::endl;
+                
+            } else {
+                std::cerr << " Failed (Returned nullptr)." << std::endl;
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "\n[Error] Exception caught: " << e.what() << std::endl;
+        }
+
+        // 线程休眠 0.5 秒
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+
+    // ---------------------------------------------------------
+    // 4. 清理环境
+    // ---------------------------------------------------------
+    // 退出前最后一次确认设备完全同步，防止销毁 global_tensor 时有遗留的 callback
+    cudaDeviceSynchronize();
+
+    std::cout << "[Main] Releasing allocator..." << std::endl;
+    release_allocator();
+    
+    std::cout << "[Main] Test completed successfully." << std::endl;
+
+    return 0;
+}
+#endif

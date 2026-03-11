@@ -278,98 +278,95 @@ void Worker::heartbeatLoop(const std::string& endpoint) {
 
 #ifdef WORKER_TEST_MAIN
 #include <iomanip>
-#include <mutex> // 新增，为了使用 std::mutex
+#include <mutex>
 
-// 模拟外层管理类的互斥锁
-std::mutex g_alloc_mutex;
-
-// 模拟外层类的同步获取方法
-PageBatch blockingGetPages(Worker& worker, int num_pages) {
-    if (num_pages <= 0) return {};
-
-    PageBatch result;
-    result.ids.reserve(num_pages);
-    result.handles.reserve(num_pages);
-
-    std::lock_guard<std::mutex> lock(g_alloc_mutex);
-    worker.requestPages(num_pages);
-
-    int remaining = num_pages;
-    while (remaining > 0) {
-        PageBatch batch = worker.tryGetHandles(remaining);
-        if (!batch.empty()) {
-            // 分别拼接 IDs 和 Handles
-            result.ids.insert(result.ids.end(), batch.ids.begin(), batch.ids.end());
-            result.handles.insert(result.handles.end(), batch.handles.begin(), batch.handles.end());
-            remaining -= batch.size();
-        } else {
-            CPU_PAUSE(); 
-        }
-    }
-
-    return result;
-}
-
-int main(int argc, char** argv) {
-    if (argc < 2) {
-        std::cout << "Usage: ./worker_latency_test <worker_id>" << std::endl;
-        return 1;
-    }
+int main() {
 
     try {
-        auto start = std::chrono::high_resolution_clock::now();
-        Worker worker(2 * 1024 * 1024, argv[1]);
-        auto end = std::chrono::high_resolution_clock::now();
+        // 1. 初始化 CUDA Driver API 和 Context
+        DRIVER_CHECK(cuInit(0));
+        CUdevice dev;
+        int logical_device = 7; // 测试默认使用设备 0
+        DRIVER_CHECK(cuDeviceGet(&dev, logical_device));
+        CUcontext ctx;
+        DRIVER_CHECK(cuDevicePrimaryCtxRetain(&ctx, dev));
+        DRIVER_CHECK(cuCtxSetCurrent(ctx));
 
-        std::cout << "\n[SUCCESS] Worker " << argv[1] << " ready. Cost " << std::chrono::duration<double, std::micro>(end - start).count() / 1000.0 
-            << "ms. Starting Asynchronous Mode Latency Test..." << std::endl;
+        auto start_w = std::chrono::high_resolution_clock::now();
+        size_t page_size = 2ULL * 1024 * 1024; // 2MB
+        Worker worker(page_size, "fsdafsd", logical_device);
+        auto end_w = std::chrono::high_resolution_clock::now();
+
+        std::cout << "\n[SUCCESS] Worker " << "fsdafsd" << " ready. Cost " 
+                  << std::chrono::duration<double, std::milli>(end_w - start_w).count() 
+                  << " ms." << std::endl;
         
-        std::vector<int> request_sizes = {1, 10, 50, 100, 512, 1000, 10000, 40000};
+        // =========================================================
+        // 2. 申请 256GB 的虚拟显存空间
+        // =========================================================
+        size_t virtual_size = 256ULL * 1024 * 1024 * 1024; // 256 GB
+        CUdeviceptr d_ptr = 0;
+        DRIVER_CHECK(cuMemAddressReserve(&d_ptr, virtual_size, 0, 0, 0));
+        std::cout << "[INFO] Reserved 256GB Virtual Memory at 0x" << std::hex << d_ptr << std::dec << std::endl;
 
-        std::cout << std::string(80, '-') << std::endl;
-        printf("%-15s %-15s %-15s %-15s %-15s\n", "Request Pages", "Mode", "Avg(us)", "Min(us)", "Max(us)");
-        std::cout << std::string(80, '-') << std::endl;
-
-        for (int size : request_sizes) {
-            std::vector<double> latencies;
-            const int iterations = 100; 
-
-            for (int i = 0; i < iterations; ++i) {
-                // --- 异步测试逻辑修改 ---
-                auto start = std::chrono::high_resolution_clock::now();
-                
-                // 直接调用模拟的外层阻塞函数，它包含了 requestPages 和 循环 tryGetHandles
-                PageBatch pages = blockingGetPages(worker, size);
-                
-                auto end = std::chrono::high_resolution_clock::now();
-                latencies.push_back(std::chrono::duration<double, std::micro>(end - start).count());
-                
-                // 3. 提取出 ID 进行释放
-                std::vector<int> ids = pages.ids;
-                worker.releasePagesById(ids);
-                
-                // 自适应等待，让 Manager 有喘息时间回收
-                if (size > 512) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                } else {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                }
-            }
-
-            double sum = 0, min_l = latencies[0], max_l = latencies[0];
-            for (double l : latencies) {
-                sum += l;
-                if (l < min_l) min_l = l;
-                if (l > max_l) max_l = l;
-            }
-
-            const char* mode_str = "ASYNC_PULL";
-            printf("%-15d %-15s %-15.2f %-15.2f %-15.2f\n", 
-                   size, mode_str, sum / iterations, min_l, max_l);
+        // =========================================================
+        // 3. 从 Manager 获取 64 个物理页句柄
+        // =========================================================
+        int num_pages = 64 * 100;
+        std::vector<int> page_ids(num_pages);
+        
+        std::cout << "[INFO] Requesting " << num_pages << " pages from Manager..." << std::flush;
+        worker.requestPages(num_pages);
+        
+        int fetched = 0;
+        while (fetched < num_pages) {
+            fetched += worker.tryGetHandles(num_pages - fetched, page_ids.data() + fetched);
+            if (fetched < num_pages) CPU_PAUSE();
         }
+        std::cout << " Done!" << std::endl;
+
+        // 获取底层所有已导入的 CUDA 句柄数组引用
+        const auto& cached_handles = worker.getCachedHandles();
+
+        // 准备访问权限描述符
+        CUmemAccessDesc accessDesc;
+        accessDesc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        accessDesc.location.id = logical_device; 
+        accessDesc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+
+        // =========================================================
+        // 4. 核心性能测试: Map & SetAccess 循环
+        // =========================================================
+        int iterations = 100; // 测试 1000 次取平均
+        std::vector<double> latencies;
+        latencies.reserve(iterations);
+
+        std::cout << "\n[INFO] Starting Latency Benchmark for " << 64 << " pages Map & SetAccess (" << iterations << " iterations)...\n";
         
-        std::cout << std::string(80, '-') << std::endl;
-        std::cout << "Test completed successfully." << std::endl;
+        for (int i = 0; i < iterations; ++i) {
+            
+            // 连续映射并赋予读写权限
+            for (int j = 0; j < 64; ++j) {    
+                cuMemMap(d_ptr + i * page_size * 64 + j * page_size, page_size, 0, cached_handles[page_ids[i * 64 + j]], 0);
+                cuMemSetAccess(d_ptr + page_size * 64 * i + j * page_size, page_size, &accessDesc, 1);
+   
+            }
+        }
+
+        // =========================================================
+        // 5. 资源清理
+        // =========================================================
+
+        for (int i = 0; i < iterations; ++i) {
+            for (int j = 0; j < 64; ++j) {
+                DRIVER_CHECK(cuMemUnmap(d_ptr + i * page_size * 64 + j * page_size, page_size));
+            }
+        }
+        std::cout << "\n[INFO] Cleaning up VMM and returning pages..." << std::endl;
+        worker.releasePagesById(page_ids);
+        DRIVER_CHECK(cuMemAddressFree(d_ptr, virtual_size));
+        
+        std::cout << "[SUCCESS] Test completed." << std::endl;
 
     } catch (const std::exception& e) {
         std::cerr << "\n[ERROR] Test failed with exception: " << e.what() << std::endl;

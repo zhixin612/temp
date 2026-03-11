@@ -28,20 +28,6 @@ GlobalTensor::GlobalTensor(Worker* w,
     worker_fetch.store(0);
 
     worker_thread = std::thread(&GlobalTensor::gt_worker_loop, this);
-
-    pthread_t native_handle = worker_thread.native_handle();
-
-    // 设置为实时优先级 (SCHED_FIFO)
-    sched_param param;
-    param.sched_priority = 80; // 范围通常是 1-99，越高越牛。给个 30 就足够秒杀普通线程了
-    
-    int ret = pthread_setschedparam(native_handle, SCHED_FIFO, &param);
-    if (ret != 0) {
-        // 注意：设置实时优先级通常需要 root 权限或者配置了 CAP_SYS_NICE 特权
-        std::cerr << "[Warning] Failed to set high priority for GT worker thread. Running with normal priority." << std::endl;
-    } else {
-        std::cout << "[Info] GT worker thread elevated to SCHED_FIFO priority." << std::endl;
-    }
 }
 
 GlobalTensor::~GlobalTensor() {
@@ -331,34 +317,34 @@ void GlobalTensor::gt_worker_loop() {
     std::shared_ptr<TensorMeta> map_target = current_tensor;
 
     while (running.load(std::memory_order_acquire)) {
-        // 恢复了打印逻辑，每完成100个任务打印一次状态和平均耗时
-        if (map_job + unmap_job != last && (map_job + unmap_job) - last >= 100) {
-            last = map_job + unmap_job;
+        // // 恢复了打印逻辑，每完成100个任务打印一次状态和平均耗时
+        // if (map_job + unmap_job != last && (map_job + unmap_job) - last >= 100) {
+        //     last = map_job + unmap_job;
             
-            auto t = current_tensor;
-            size_t current_tail = t->tail.load(std::memory_order_relaxed);
-            size_t pending_pages = pending_map_pages.load(std::memory_order_relaxed);
+        //     auto t = current_tensor;
+        //     size_t current_tail = t->tail.load(std::memory_order_relaxed);
+        //     size_t pending_pages = pending_map_pages.load(std::memory_order_relaxed);
             
-            size_t current_head = t->head; 
-            size_t remaining_virtual = t->capacity - current_head;
+        //     size_t current_head = t->head; 
+        //     size_t remaining_virtual = t->capacity - current_head;
 
-            // --- 新增：计算平均耗时 (微秒/页) ---
-            double avg_map_time_us = 0.0;
-            double avg_access_time_us = 0.0;
-            if (total_mapped_pages_stats > 0) {
-                // 将纳秒转为微秒再除以页数
-                avg_map_time_us = (total_map_time_ns / 1000.0) / total_mapped_pages_stats;
-                avg_access_time_us = (total_access_time_ns / 1000.0) / total_mapped_pages_stats;
-            }
+        //     // --- 新增：计算平均耗时 (微秒/页) ---
+        //     double avg_map_time_us = 0.0;
+        //     double avg_access_time_us = 0.0;
+        //     if (total_mapped_pages_stats > 0) {
+        //         // 将纳秒转为微秒再除以页数
+        //         avg_map_time_us = (total_map_time_ns / 1000.0) / total_mapped_pages_stats;
+        //         avg_access_time_us = (total_access_time_ns / 1000.0) / total_mapped_pages_stats;
+        //     }
 
-            LOGI("map job: %zu, unmap job: %zu, worker fetch: %d | "
-                 "H: %zu MB, T: %zu MB, PendingP: %zu | "
-                 "Rem Virt: %zu MB | Avg Map Time: %.2f us/page | Avg Access Time: %.2f us/page", 
-                 map_job, unmap_job, worker_fetch.load(),
-                 current_head / (1024 * 1024), current_tail / (1024 * 1024), pending_pages,
-                 remaining_virtual / (1024 * 1024),
-                 avg_map_time_us, avg_access_time_us);
-        }
+        //     LOGI("map job: %zu, unmap job: %zu, worker fetch: %d | "
+        //          "H: %zu MB, T: %zu MB, PendingP: %zu | "
+        //          "Rem Virt: %zu MB | Avg Map Time: %.2f us/page | Avg Access Time: %.2f us/page", 
+        //          map_job, unmap_job, worker_fetch.load(),
+        //          current_head / (1024 * 1024), current_tail / (1024 * 1024), pending_pages,
+        //          remaining_virtual / (1024 * 1024),
+        //          avg_map_time_us, avg_access_time_us);
+        // }
 
         GTTask task;
         if (!task_queue.pop_highest(task)) {
@@ -498,6 +484,11 @@ void GlobalTensor::gt_worker_loop() {
             total_map_time_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(after_map_time - map_start_time).count();
             total_access_time_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(end_time - after_map_time).count();
             total_mapped_pages_stats += pages_to_map;
+            // auto tim = std::chrono::duration_cast<std::chrono::nanoseconds>(end_time - after_map_time).count();
+            // LOGI("set access for %zu cost %.2f, avg %.2f",
+            //      pages_to_map, 
+            //      tim * 1.0, 
+            //      tim * 1.0 / pages_to_map / 1024.0);
             // ==========================================
             // === 打点结束：累加总时间和映射的页数 ===
             // ==========================================
