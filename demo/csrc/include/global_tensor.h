@@ -64,6 +64,36 @@ public:
         return true;
     }
 
+    size_t steal_map_handles(size_t target_count, std::vector<int>& out_handles) {
+        if (target_count == 0) return 0;
+        size_t stolen = 0;
+        
+        while (lock.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
+        
+        for (auto it = q.begin(); it != q.end() && stolen < target_count; ) {
+            if (it->type == GTTaskType::MAP) {
+                size_t available = it->page_ids.size();
+                size_t needed = target_count - stolen;
+                
+                if (available <= needed) {
+                    out_handles.insert(out_handles.end(), it->page_ids.begin(), it->page_ids.end());
+                    stolen += available;
+                    it = q.erase(it);
+                } else {
+                    out_handles.insert(out_handles.end(), it->page_ids.begin(), it->page_ids.begin() + needed);
+                    it->page_ids.erase(it->page_ids.begin(), it->page_ids.begin() + needed);
+                    stolen += needed;
+                    break;
+                }
+            } else {
+                ++it;
+            }
+        }
+        
+        lock.clear(std::memory_order_release);
+        return stolen;
+    }
+
 private:
     std::deque<GTTask> q;
     std::atomic_flag lock = ATOMIC_FLAG_INIT;
@@ -96,6 +126,10 @@ public:
         if (map_q.pop_front(task)) return true;
         if (unmap_free_q.pop_front(task)) return true;
         return false;
+    }
+
+    size_t steal_map_handles(size_t target_count, std::vector<int>& out_handles) {
+        return map_q.steal_map_handles(target_count, out_handles);
     }
 
 private:
@@ -150,11 +184,15 @@ public:
     // 暴露给 Allocator 使用，用于提交 Bypass 回收的 MAP 任务
     void add_pending_map_pages(size_t count); 
 
+    size_t reclaim_to_worker(size_t target_count);
+
     inline size_t get_MAX_MAP_BATCH() {
         return MAX_MAP_BATCH;
     }
 
     size_t get_available_memory();
+
+    
 
 private:
     void gt_worker_loop(); 
@@ -170,6 +208,9 @@ private:
     std::mutex gt_mutex; // 保护 tensors 数组
     std::vector<std::shared_ptr<TensorMeta>> tensors;
     std::shared_ptr<TensorMeta> current_tensor;
+
+    // 控制malloc和reclaim互斥
+    std::mutex alloc_mutex;
 
     GTTaskPriorityQueue task_queue;
     

@@ -116,6 +116,78 @@ void CUDAAllocator::free(void* ptr, size_t size, int device, cudaStream_t stream
     }
 }
 
+// 返回若干个句柄及其 ID (消费式提取)
+std::vector<std::pair<int, uint64_t>> CUDAAllocator::get_handles_and_ids(int count) {
+    if (count <= 0) return {};
+    
+    std::vector<int> ids(count);
+    size_t fetched = worker.tryGetHandles(count, ids.data());
+    ids.resize(fetched);
+    
+    std::vector<std::pair<int, uint64_t>> result;
+    result.reserve(fetched);
+    
+    const auto& cached_handles = worker.getCachedHandles();
+    for (int id : ids) {
+        // CUmemGenericAllocationHandle 底层通常是 unsigned long long 或句柄指针
+        // 这里转为 uint64_t 以便安全穿越 pybind11 边界
+        uint64_t handle_val = static_cast<uint64_t>(cached_handles[id]);
+        result.push_back({id, handle_val});
+    }
+    return result;
+}
+
+// 请求一定数量的显存，并提交 map 任务 (扩容)
+void CUDAAllocator::request_memory_and_map(int count) {
+    if (count <= 0) return;
+    
+    // 向 Manager 请求物理页
+    worker.requestPages(count);
+    
+    std::vector<int> ids(count);
+    size_t fetched = worker.tryGetHandles(count, ids.data());
+    
+    if (fetched > 0) {
+        ids.resize(fetched);
+        
+        // 增加 pending 容量屏障
+        global_tensor->add_pending_map_pages(fetched);
+        
+        size_t max_batch = global_tensor->get_MAX_MAP_BATCH();
+        
+        // 切分 MAP 任务提交
+        for (size_t i = 0; i < fetched; i += max_batch) {
+            size_t chunk_size = std::min(max_batch, fetched - i);
+            GTTask map_task;
+            map_task.type = GTTaskType::MAP;
+            map_task.page_ids = std::vector<int>(ids.begin() + i, ids.begin() + i + chunk_size);
+            global_tensor->submit_task(map_task);
+        }
+    }
+}
+
+// 释放一定数量的句柄并归还给 Manager (缩容)
+void CUDAAllocator::release_memory(int count) {
+    if (count <= 0) return;
+    
+    // 第一步：从 GlobalTensor (流水线) 中强行剥离指定数量的句柄
+    // reclaim_to_worker 内部已经调用了 worker->recycleHandleIds，将句柄放入了 available_handle_ids
+    size_t reclaimed = global_tensor->reclaim_to_worker(count);
+    
+    if (reclaimed > 0) {
+        std::vector<int> ids_to_release(reclaimed);
+        
+        // 第二步：从 worker 本地的可用队列中提取出来
+        size_t fetched = worker.tryGetHandles(reclaimed, ids_to_release.data());
+        ids_to_release.resize(fetched);
+        
+        // 第三步：彻底调用 releasePagesById，将其物理显存还给操作系统 / Manager
+        if (fetched > 0) {
+            worker.releasePagesById(ids_to_release);
+        }
+    }
+}
+
 // ==========================================
 // === 核心部分：导出符号给 PyTorch ===
 // ==========================================
@@ -160,4 +232,22 @@ void release_allocator() {
         g_allocator = nullptr;
         std::cout << "[Info] Allocator released." << std::endl;
     }
+}
+
+std::vector<std::pair<int, uint64_t>> get_allocator_handles_and_ids(int count) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_allocator) throw std::runtime_error("Allocator not initialized!");
+    return g_allocator->get_handles_and_ids(count);
+}
+
+void request_allocator_memory_and_map(int count) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_allocator) throw std::runtime_error("Allocator not initialized!");
+    g_allocator->request_memory_and_map(count);
+}
+
+void release_allocator_memory(int count) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_allocator) throw std::runtime_error("Allocator not initialized!");
+    g_allocator->release_memory(count);
 }

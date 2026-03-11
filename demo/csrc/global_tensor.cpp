@@ -112,6 +112,7 @@ void* GlobalTensor::malloc(
     size_t page_sz = worker->getPageSize();
     
     while (true) {
+        std::unique_lock<std::mutex> alock(alloc_mutex);
         auto tensor = current_tensor;
 
         size_t current_head = tensor->head.load(std::memory_order_relaxed);
@@ -124,6 +125,7 @@ void* GlobalTensor::malloc(
             switch_task.type = GTTaskType::SWITCH_TENSOR;
             submit_task(switch_task); 
             
+            alock.unlock();
             std::unique_lock<std::mutex> cv_lock(switch_cv_mutex);
             switch_cv.wait(cv_lock, [this, tensor]() { 
                 return this->current_tensor != tensor; 
@@ -212,6 +214,87 @@ void* GlobalTensor::malloc(
         
         return (void*)(tensor->v_addr + aligned_head);
     }
+}
+
+size_t GlobalTensor::reclaim_to_worker(size_t target_count) {
+    if (target_count == 0) return 0;
+    
+    size_t page_sz = worker->getPageSize();
+    std::vector<int> reclaimed_handles;
+    reclaimed_handles.reserve(target_count);
+
+    // 与 Malloc 抢锁，保证前端分配和扫尾行为不撕裂
+    std::unique_lock<std::mutex> alock(alloc_mutex);
+    
+    // 阶段 A：从排队的 MAP 任务中“白嫖”
+    size_t stolen_from_q = task_queue.steal_map_handles(target_count, reclaimed_handles);
+    if (stolen_from_q > 0) {
+        // 使用 worker_map_seqlock 保证更新状态的安全
+        worker_map_seqlock.fetch_add(1, std::memory_order_release);
+        pending_map_pages.fetch_sub(stolen_from_q, std::memory_order_release);
+        worker_map_seqlock.fetch_add(1, std::memory_order_release);
+    }
+
+    size_t remaining = target_count - stolen_from_q;
+    
+    // 阶段 B：如果不够，借用 Malloc 的状态机从 Head "空转分配"
+    if (remaining > 0) {
+        auto tensor = current_tensor;
+        size_t current_head = tensor->head.load(std::memory_order_relaxed);
+        size_t aligned_head = (current_head + 511) & ~511; 
+        
+        // 我们只拿已经 physically mapped 的部分 (tail)，避免阻塞和等待后台线程
+        size_t current_tail = tensor->tail.load(std::memory_order_acquire);
+        
+        if (current_tail > aligned_head) {
+            size_t available_pages = (current_tail - aligned_head) / page_sz;
+            size_t pages_to_take = std::min(remaining, available_pages);
+            
+            if (pages_to_take > 0) {
+                size_t new_head = aligned_head + pages_to_take * page_sz;
+                
+                // 像 malloc 一样推高 head 侵吞空间
+                tensor->head.store(new_head, std::memory_order_release);
+                
+                size_t target_sealed = new_head / page_sz;
+                std::vector<size_t> unmap_indices;
+                
+                // 触发原生的封存扫尾闭环
+                for (size_t i = tensor->sealed_page_idx; i < target_sealed; ++i) {
+                    int page_id = tensor->mapped_page_ids[i];
+                    if (page_id != -1) {
+                        // 因为没有真正给 PyTorch，所以它的 ref_count 是 1
+                        // fetch_sub(1) 会返回 1（减为0），直接触发完美回收！
+                        if (page_ref_counts[page_id].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                            reclaimed_handles.push_back(page_id);
+                            unmap_indices.push_back(i);
+                        }
+                    }
+                }
+                tensor->sealed_page_idx = target_sealed; 
+                
+                // 把“空转”扫过的空间提交给后台解绑，保证后续 ADDRESS_FREE 能够正常触发
+                if (!unmap_indices.empty()) {
+                    GTTask unmap_task;
+                    unmap_task.type = GTTaskType::UNMAP;
+                    unmap_task.tensor = tensor;
+                    unmap_task.unmap_indices = std::move(unmap_indices);
+                    submit_task(unmap_task);
+                }
+            }
+        }
+    }
+    
+    // 释放前端锁
+    alock.unlock();
+    
+    // 阶段 C：将“偷来”和“骗来”的句柄统统还给 Worker
+    // 注意：这里不再像 free 里那样循环触发 map 任务补贴池子，而是彻底抽离
+    if (!reclaimed_handles.empty()) {
+        worker->recycleHandleIds(reclaimed_handles);
+    }
+    
+    return reclaimed_handles.size(); // 返回实际成功回收的句柄数
 }
 
 void GlobalTensor::free(

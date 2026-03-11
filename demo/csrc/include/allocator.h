@@ -49,6 +49,15 @@ public:
     void* malloc(ssize_t size, int device, cudaStream_t stream);
     void free(void* ptr, size_t size, int device, cudaStream_t stream);
 
+    // 返回若干个句柄及其 ID
+    std::vector<std::pair<int, uint64_t>> get_handles_and_ids(int count);
+    
+    // 请求一定数量的显存，并提交 map 任务
+    void request_memory_and_map(int count);
+    
+    // 释放一定数量的句柄并彻底归还
+    void release_memory(int count);
+
 private:
     int device;
     int init_handles; 
@@ -65,5 +74,9 @@ private:
 
 void init_allocator(const std::string& socket_path, size_t page_size, int device_id, int min_handles = 64, size_t virtual_size = 5ULL * 1024 * 1024 * 1024 * 1024);
 void release_allocator();
+
+std::vector<std::pair<int, uint64_t>> get_allocator_handles_and_ids(int count);
+void request_allocator_memory_and_map(int count);
+void release_allocator_memory(int count);
 
 #endif // CUDA_ALLOCATOR_H
