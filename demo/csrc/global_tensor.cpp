@@ -2,16 +2,17 @@
 #include <stdexcept>
 #include <algorithm>
 
-GlobalTensor::GlobalTensor(Worker* w,
-                           const std::vector<CUmemGenericAllocationHandle>& handles, 
-                           int dev, 
-                           size_t v_size)
-    : worker(w),
-      cached_handles(handles),
-      device(dev), 
-      virtual_size(v_size), 
-      running(true), 
-      pending_map_pages(0) {
+GlobalTensor::GlobalTensor(
+        Worker* w,
+        const std::vector<CUmemGenericAllocationHandle>& handles, 
+        int dev, 
+        size_t v_size
+    ): worker(w),
+       cached_handles(handles),
+       device(dev), 
+       virtual_size(v_size), 
+       running(true), 
+       pending_map_pages(0) {
     
     cuCtxGetCurrent(&primary_ctx);
 
@@ -102,42 +103,11 @@ void GlobalTensor::add_pending_map_pages(size_t count) {
     pending_map_pages.fetch_add(count, std::memory_order_release);
 }
 
-size_t GlobalTensor::get_available_memory() {
-    std::shared_ptr<TensorMeta> t;
-    {
-        // 抓取 switch_cv_mutex，安全获取当前正在服役的 Tensor
-        std::lock_guard<std::mutex> lock(switch_cv_mutex);
-        t = current_tensor;
-    }
-    if (!t) return 0;
-
-    size_t current_tail;
-    size_t pending_bytes;
-    uint32_t seq;
-    size_t page_sz = worker->getPageSize();
-
-    // 1. 无锁获取准确的物理余量水位线 (SeqLock)
-    do {
-        seq = worker_map_seqlock.load(std::memory_order_acquire);
-        if (seq & 1) {
-            std::this_thread::yield();
-            continue;
-        }
-        current_tail = t->tail.load(std::memory_order_acquire);
-        pending_bytes = pending_map_pages.load(std::memory_order_acquire) * page_sz;
-    } while (seq != worker_map_seqlock.load(std::memory_order_acquire));
-
-    // 2. 读取逻辑分配的指针位置
-    size_t current_head = t->head.load(std::memory_order_acquire);
-    
-    // 物理页上限
-    size_t projected_tail = current_tail + pending_bytes;
-
-    // 3. 计算真实剩余：哪怕物理页还在 pending 里，只要被 head 提前越过了，就不算“可用”了
-    return projected_tail > current_head ? (projected_tail - current_head) : 0;
-}
-
-void* GlobalTensor::malloc(size_t size, cudaStream_t stream, std::vector<int>& out_page_ids) {
+void* GlobalTensor::malloc(
+        size_t size, 
+        cudaStream_t stream, 
+        std::vector<int>& out_page_ids
+    ) {
     size_t alignment = 512;
     size_t page_sz = worker->getPageSize();
     
@@ -244,7 +214,10 @@ void* GlobalTensor::malloc(size_t size, cudaStream_t stream, std::vector<int>& o
     }
 }
 
-void GlobalTensor::free(void* ptr, const std::vector<int>& page_ids) {
+void GlobalTensor::free(
+        void* ptr, 
+        const std::vector<int>& page_ids
+    ) {
     size_t page_sz = worker->getPageSize();
     CUdeviceptr v_ptr = (CUdeviceptr)ptr;
     CUdeviceptr base_v_addr = v_ptr & ~(page_sz - 1);
@@ -306,242 +279,213 @@ void GlobalTensor::free(void* ptr, const std::vector<int>& page_ids) {
 }
 
 void GlobalTensor::gt_worker_loop() {
-    size_t map_job = 0, unmap_job = 0, last = 0;
-    uint64_t total_map_time_ns = 0;
-    uint64_t total_access_time_ns = 0;
-    uint64_t total_mapped_pages_stats = 0;
-
     DRIVER_CHECK(cuCtxSetCurrent(primary_ctx));
     size_t page_sz = worker->getPageSize();
     // 记录当前正在map的tensor
     std::shared_ptr<TensorMeta> map_target = current_tensor;
 
     while (running.load(std::memory_order_acquire)) {
-        // // 恢复了打印逻辑，每完成100个任务打印一次状态和平均耗时
-        // if (map_job + unmap_job != last && (map_job + unmap_job) - last >= 100) {
-        //     last = map_job + unmap_job;
-            
-        //     auto t = current_tensor;
-        //     size_t current_tail = t->tail.load(std::memory_order_relaxed);
-        //     size_t pending_pages = pending_map_pages.load(std::memory_order_relaxed);
-            
-        //     size_t current_head = t->head.load(std::memory_order_relaxed); 
-        //     size_t remaining_virtual = t->capacity - current_head;
-
-        //     // --- 新增：计算平均耗时 (微秒/页) ---
-        //     double avg_map_time_us = 0.0;
-        //     double avg_access_time_us = 0.0;
-        //     if (total_mapped_pages_stats > 0) {
-        //         // 将纳秒转为微秒再除以页数
-        //         avg_map_time_us = (total_map_time_ns / 1000.0) / total_mapped_pages_stats;
-        //         avg_access_time_us = (total_access_time_ns / 1000.0) / total_mapped_pages_stats;
-        //     }
-
-        //     LOGI("map job: %zu, unmap job: %zu, worker fetch: %d | "
-        //          "H: %zu MB, T: %zu MB, PendingP: %zu | "
-        //          "Rem Virt: %zu MB | Avg Map Time: %.2f us/page | Avg Access Time: %.2f us/page", 
-        //          map_job, unmap_job, worker_fetch.load(),
-        //          current_head / (1024 * 1024), current_tail / (1024 * 1024), pending_pages,
-        //          remaining_virtual / (1024 * 1024),
-        //          avg_map_time_us, avg_access_time_us);
-        // }
-
         GTTask task;
         if (!task_queue.pop_highest(task)) {
             std::this_thread::yield();
             continue;
         }
 
+        // 核心调度：根据任务类型分发到对应的处理函数
         if (task.type == GTTaskType::SWITCH_TENSOR) {
-            std::shared_ptr<TensorMeta> new_tensor;
-            {
-                // 检测并创建新tensor
-                std::lock_guard<std::mutex> lock(gt_mutex);
-                auto it = std::find(tensors.begin(), tensors.end(), current_tensor);
-                
-                if (std::next(it) == tensors.end()) {
-                    new_tensor = std::make_shared<TensorMeta>(virtual_size, page_sz);
-                    DRIVER_CHECK(cuMemAddressReserve(&new_tensor->v_addr, virtual_size, 0, 0, 0));
-                    tensors.push_back(new_tensor);
-                } else {
-                    new_tensor = *std::next(it);
-                }
-
-                // 清理旧tensor上的句柄
-                current_tensor->is_active = false;
-                size_t final_mapped_pages = current_tensor->tail.load(std::memory_order_relaxed) / page_sz;
-                std::vector<int> pages_to_recycle;
-                std::vector<size_t> unmap_indices;
-                
-                // 把从 sealed_page_idx 开始直到物理映射终点（tail）的所有页面全部剥离
-                for (size_t i = current_tensor->sealed_page_idx; i < final_mapped_pages; ++i) {
-                    int page_id = current_tensor->mapped_page_ids[i];
-                    if (page_id != -1) {
-                        if (page_ref_counts[page_id].fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                            pages_to_recycle.push_back(page_id);
-                            unmap_indices.push_back(i);
-                        }
-                    }
-                }
-                current_tensor->sealed_page_idx = final_mapped_pages;
-                current_tensor->target_unmap_count = final_mapped_pages;
-                
-                if (!pages_to_recycle.empty()) {
-                    GTTask unmap_task;
-                    unmap_task.type = GTTaskType::UNMAP;
-                    unmap_task.tensor = current_tensor;
-                    unmap_task.unmap_indices = std::move(unmap_indices);
-                    submit_task(unmap_task); 
-
-                    size_t recycle_count = pages_to_recycle.size();
-                    pending_map_pages.fetch_add(recycle_count, std::memory_order_release);
-                    
-                    for (size_t i = 0; i < recycle_count; i += MAX_MAP_BATCH) {
-                        size_t chunk = std::min(MAX_MAP_BATCH, recycle_count - i);
-                        GTTask mt;
-                        mt.type = GTTaskType::MAP;
-                        mt.page_ids = std::vector<int>(pages_to_recycle.begin() + i, pages_to_recycle.begin() + i + chunk);
-                        submit_task(mt);
-                    }
-                }
-                
-                if (current_tensor->unmapped_pages_count.load(std::memory_order_acquire) == current_tensor->target_unmap_count) {
-                    GTTask free_task; 
-                    free_task.type = GTTaskType::ADDRESS_FREE; 
-                    free_task.tensor = current_tensor;
-                    submit_task(free_task);
-                }
-            }
-
-            // 更新tensor，并唤醒
-            {
-                std::lock_guard<std::mutex> cv_lock(switch_cv_mutex);
-                current_tensor = new_tensor;
-            }
-            map_target = current_tensor;
-
-            switch_cv.notify_all();
-
-        } else if (task.type == GTTaskType::MAP) {
-            auto t = map_target;
-            size_t current_tail = t->tail.load(std::memory_order_relaxed);
-            size_t num_pages = task.page_ids.size();
-            
-            size_t allowed_pages = (t->capacity - current_tail) / page_sz;
-            
-            if (unlikely(allowed_pages == 0)) {
-                task_queue.requeue_map(task);
-                std::shared_ptr<TensorMeta> next_tensor;
-                {
-                    std::lock_guard<std::mutex> lock(gt_mutex);
-                    auto it = std::find(tensors.begin(), tensors.end(), map_target);
-                    
-                    if (it != tensors.end() && std::next(it) != tensors.end()) {
-                        next_tensor = *std::next(it);
-                    } else {
-                        next_tensor = std::make_shared<TensorMeta>(virtual_size, page_sz);
-                        DRIVER_CHECK(cuMemAddressReserve(&next_tensor->v_addr, virtual_size, 0, 0, 0));
-                        tensors.push_back(next_tensor);
-                    }
-                }
-                
-                map_target = next_tensor;
-                continue;
-            }
-
-            size_t pages_to_map = std::min(num_pages, allowed_pages);
-            map_job += pages_to_map;
-            
-            // ==========================================
-            // === 打点开始：包裹真正执行映射的 CUDA API ===
-            // ==========================================
-            auto map_start_time = std::chrono::high_resolution_clock::now();
-
-            size_t offset = current_tail;
-            size_t page_idx = current_tail / page_sz;
-
-            for (size_t i = 0; i < pages_to_map; ++i) {
-                int page_id = task.page_ids[i];
-                
-                LOOP_SAFE_CALL(cuMemMap(t->v_addr + offset, page_sz, 0, cached_handles[page_id], 0));
-                
-                t->mapped_page_ids[page_idx] = page_id;
-                page_ref_counts[page_id].store(1, std::memory_order_relaxed);
-                
-                offset += page_sz;
-                page_idx++;
-            }
-
-            auto after_map_time = std::chrono::high_resolution_clock::now();
-
-            CUmemAccessDesc accessDesc = {};
-            accessDesc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-            accessDesc.location.id = device;
-            accessDesc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-            LOOP_SAFE_CALL(cuMemSetAccess(t->v_addr + current_tail, pages_to_map * page_sz, &accessDesc, 1));
-            auto end_time = std::chrono::high_resolution_clock::now();
-            
-            total_map_time_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(after_map_time - map_start_time).count();
-            total_access_time_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(end_time - after_map_time).count();
-            total_mapped_pages_stats += pages_to_map;
-            // auto tim = std::chrono::duration_cast<std::chrono::nanoseconds>(end_time - after_map_time).count();
-            // LOGI("set access for %zu cost %.2f, avg %.2f",
-            //      pages_to_map, 
-            //      tim * 1.0, 
-            //      tim * 1.0 / pages_to_map / 1024.0);
-            // ==========================================
-            // === 打点结束：累加总时间和映射的页数 ===
-            // ==========================================
-            
-            
-            worker_map_seqlock.fetch_add(1, std::memory_order_release); // 进入奇数
-            
-            t->tail.fetch_add(pages_to_map * page_sz, std::memory_order_release);
-            pending_map_pages.fetch_sub(pages_to_map, std::memory_order_release);
-            
-            worker_map_seqlock.fetch_add(1, std::memory_order_release); // 恢复偶数
-            
-            if (pages_to_map < num_pages) {
-                GTTask remainder;
-                remainder.type = GTTaskType::MAP;
-                remainder.page_ids = std::vector<int>(task.page_ids.begin() + pages_to_map, task.page_ids.end());
-                task_queue.requeue_map(remainder);
-            }
-
-        } else if (task.type == GTTaskType::UNMAP) {
-            unmap_job += 1;
-            // 普通 Tensor 的离散地址解绑
-            auto t = task.tensor;
-            
-            // 【核心】只从尾部弹出一个 index 去解绑！
-            size_t idx = task.unmap_indices.back();
-            task.unmap_indices.pop_back();
-            
-            cuMemUnmap(t->v_addr + idx * page_sz, page_sz);
-            
-            // 如果这个任务里还有没解绑完的 index，塞回队列！
-            if (!task.unmap_indices.empty()) {
-                task_queue.requeue_unmap(task);
-            }
-            
-            // 全局进度只 +1
-            size_t current_unmapped = t->unmapped_pages_count.fetch_add(1, std::memory_order_release) + 1;
-            
-            // 同样检查是否触发 ADDRESS_FREE
-            if (!t->is_active && current_unmapped == t->target_unmap_count) {
-                GTTask free_task; 
-                free_task.type = GTTaskType::ADDRESS_FREE; 
-                free_task.tensor = t;
-                submit_task(free_task);
-            }
-            
-        } else if (task.type == GTTaskType::ADDRESS_FREE) {
-            // 普通 Tensor 的地址释放及元数据清理
-            auto t = task.tensor;
-            cuMemAddressFree(t->v_addr, t->capacity);
-            
-            std::lock_guard<std::mutex> lock(gt_mutex);
-            tensors.erase(std::remove(tensors.begin(), tensors.end(), t), tensors.end());
+            handle_switch_tensor(map_target, page_sz);
+        } 
+        else if (task.type == GTTaskType::MAP) {
+            handle_map_task(task, map_target, page_sz);
+        } 
+        else if (task.type == GTTaskType::UNMAP) {
+            handle_unmap_task(task, page_sz);
+        } 
+        else if (task.type == GTTaskType::ADDRESS_FREE) {
+            handle_address_free_task(task);
         }
     }
+}
+
+void GlobalTensor::handle_switch_tensor(
+        std::shared_ptr<TensorMeta>& map_target, 
+        size_t page_sz
+    ) {
+    std::shared_ptr<TensorMeta> new_tensor;
+    {
+        // 检测并创建新tensor
+        std::lock_guard<std::mutex> lock(gt_mutex);
+        auto it = std::find(tensors.begin(), tensors.end(), current_tensor);
+        
+        if (std::next(it) == tensors.end()) {
+            new_tensor = std::make_shared<TensorMeta>(virtual_size, page_sz);
+            DRIVER_CHECK(cuMemAddressReserve(&new_tensor->v_addr, virtual_size, 0, 0, 0));
+            tensors.push_back(new_tensor);
+        } else {
+            new_tensor = *std::next(it);
+        }
+
+        // 清理旧tensor上的句柄
+        current_tensor->is_active = false;
+        size_t final_mapped_pages = current_tensor->tail.load(std::memory_order_relaxed) / page_sz;
+        std::vector<int> pages_to_recycle;
+        std::vector<size_t> unmap_indices;
+        
+        // 把从 sealed_page_idx 开始直到物理映射终点（tail）的所有页面全部剥离
+        for (size_t i = current_tensor->sealed_page_idx; i < final_mapped_pages; ++i) {
+            int page_id = current_tensor->mapped_page_ids[i];
+            if (page_id != -1) {
+                if (page_ref_counts[page_id].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    pages_to_recycle.push_back(page_id);
+                    unmap_indices.push_back(i);
+                }
+            }
+        }
+        current_tensor->sealed_page_idx = final_mapped_pages;
+        current_tensor->target_unmap_count = final_mapped_pages;
+        
+        if (!pages_to_recycle.empty()) {
+            GTTask unmap_task;
+            unmap_task.type = GTTaskType::UNMAP;
+            unmap_task.tensor = current_tensor;
+            unmap_task.unmap_indices = std::move(unmap_indices);
+            submit_task(unmap_task); 
+
+            size_t recycle_count = pages_to_recycle.size();
+            pending_map_pages.fetch_add(recycle_count, std::memory_order_release);
+            
+            for (size_t i = 0; i < recycle_count; i += MAX_MAP_BATCH) {
+                size_t chunk = std::min(MAX_MAP_BATCH, recycle_count - i);
+                GTTask mt;
+                mt.type = GTTaskType::MAP;
+                mt.page_ids = std::vector<int>(pages_to_recycle.begin() + i, pages_to_recycle.begin() + i + chunk);
+                submit_task(mt);
+            }
+        }
+        
+        if (current_tensor->unmapped_pages_count.load(std::memory_order_acquire) == current_tensor->target_unmap_count) {
+            GTTask free_task; 
+            free_task.type = GTTaskType::ADDRESS_FREE; 
+            free_task.tensor = current_tensor;
+            submit_task(free_task);
+        }
+    }
+
+    // 更新tensor，并唤醒
+    {
+        std::lock_guard<std::mutex> cv_lock(switch_cv_mutex);
+        current_tensor = new_tensor;
+    }
+    map_target = current_tensor;
+
+    switch_cv.notify_all();
+}
+
+void GlobalTensor::handle_map_task(
+        GTTask& task,
+        std::shared_ptr<TensorMeta>& map_target,
+        size_t page_sz
+    ) {
+    auto t = map_target;
+    size_t current_tail = t->tail.load(std::memory_order_relaxed);
+    size_t num_pages = task.page_ids.size();
+    
+    size_t allowed_pages = (t->capacity - current_tail) / page_sz;
+    
+    if (unlikely(allowed_pages == 0)) {
+        task_queue.requeue_map(task);
+        std::shared_ptr<TensorMeta> next_tensor;
+        {
+            std::lock_guard<std::mutex> lock(gt_mutex);
+            auto it = std::find(tensors.begin(), tensors.end(), map_target);
+            
+            if (it != tensors.end() && std::next(it) != tensors.end()) {
+                next_tensor = *std::next(it);
+            } else {
+                next_tensor = std::make_shared<TensorMeta>(virtual_size, page_sz);
+                DRIVER_CHECK(cuMemAddressReserve(&next_tensor->v_addr, virtual_size, 0, 0, 0));
+                tensors.push_back(next_tensor);
+            }
+        }
+        
+        map_target = next_tensor;
+        return; // 直接返回，等待下一轮处理
+    }
+
+    size_t pages_to_map = std::min(num_pages, allowed_pages);
+    
+    auto map_start_time = std::chrono::high_resolution_clock::now();
+
+    size_t offset = current_tail;
+    size_t page_idx = current_tail / page_sz;
+
+    for (size_t i = 0; i < pages_to_map; ++i) {
+        int page_id = task.page_ids[i];
+        
+        LOOP_SAFE_CALL(cuMemMap(t->v_addr + offset, page_sz, 0, cached_handles[page_id], 0));
+        
+        t->mapped_page_ids[page_idx] = page_id;
+        page_ref_counts[page_id].store(1, std::memory_order_relaxed);
+        
+        offset += page_sz;
+        page_idx++;
+    }
+
+    CUmemAccessDesc accessDesc = {};
+    accessDesc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    accessDesc.location.id = device;
+    accessDesc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    LOOP_SAFE_CALL(cuMemSetAccess(t->v_addr + current_tail, pages_to_map * page_sz, &accessDesc, 1));
+    
+    
+    worker_map_seqlock.fetch_add(1, std::memory_order_release); // 进入奇数
+    
+    t->tail.fetch_add(pages_to_map * page_sz, std::memory_order_release);
+    pending_map_pages.fetch_sub(pages_to_map, std::memory_order_release);
+    
+    worker_map_seqlock.fetch_add(1, std::memory_order_release); // 恢复偶数
+    
+    if (pages_to_map < num_pages) {
+        GTTask remainder;
+        remainder.type = GTTaskType::MAP;
+        remainder.page_ids = std::vector<int>(task.page_ids.begin() + pages_to_map, task.page_ids.end());
+        task_queue.requeue_map(remainder);
+    }
+}
+
+void GlobalTensor::handle_unmap_task(
+        GTTask& task, 
+        size_t page_sz
+    ) {
+    auto t = task.tensor;
+    
+    // 【核心】只从尾部弹出一个 index 去解绑
+    size_t idx = task.unmap_indices.back();
+    task.unmap_indices.pop_back();
+    
+    cuMemUnmap(t->v_addr + idx * page_sz, page_sz);
+    
+    // 如果这个任务里还有没解绑完的 index，塞回队列
+    if (!task.unmap_indices.empty()) {
+        task_queue.requeue_unmap(task);
+    }
+    
+    // 全局进度 +1
+    size_t current_unmapped = t->unmapped_pages_count.fetch_add(1, std::memory_order_release) + 1;
+    
+    // 检查是否触发 ADDRESS_FREE
+    if (!t->is_active && current_unmapped == t->target_unmap_count) {
+        GTTask free_task; 
+        free_task.type = GTTaskType::ADDRESS_FREE; 
+        free_task.tensor = t;
+        submit_task(free_task);
+    }
+}
+
+void GlobalTensor::handle_address_free_task(GTTask& task) {
+    auto t = task.tensor;
+    cuMemAddressFree(t->v_addr, t->capacity);
+    
+    std::lock_guard<std::mutex> lock(gt_mutex);
+    tensors.erase(std::remove(tensors.begin(), tensors.end(), t), tensors.end());
 }

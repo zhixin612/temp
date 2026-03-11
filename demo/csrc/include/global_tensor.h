@@ -186,6 +186,16 @@ private:
     std::atomic<int> worker_fetch;
 
     const size_t MAX_MAP_BATCH = 64;
+
+
+    // gc_worker_loop 子任务
+    void handle_switch_tensor(std::shared_ptr<TensorMeta>& map_target, size_t page_sz);
+    
+    void handle_map_task(GTTask& task, std::shared_ptr<TensorMeta>& map_target, size_t page_sz);
+                         
+    void handle_unmap_task(GTTask& task, size_t page_sz);
+    
+    void handle_address_free_task(GTTask& task);
 };
 
 #endif // GLOBAL_TENSOR_H
