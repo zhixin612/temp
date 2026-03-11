@@ -109,7 +109,7 @@ struct TensorMeta {
     size_t capacity;
     
     // 仅由 Malloc 读写，无需 atomic
-    size_t head;         
+    std::atomic<size_t> head;      
 
     size_t sealed_page_idx;
 
@@ -154,6 +154,8 @@ public:
         return MAX_MAP_BATCH;
     }
 
+    size_t get_available_memory();
+
 private:
     void gt_worker_loop(); 
     
@@ -172,6 +174,7 @@ private:
     GTTaskPriorityQueue task_queue;
     
     std::atomic<size_t> pending_map_pages;
+    std::atomic<uint32_t> worker_map_seqlock{0};
     
     // 用于低频重负载的阻塞同步
     std::mutex switch_cv_mutex;

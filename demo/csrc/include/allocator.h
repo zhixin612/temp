@@ -51,7 +51,7 @@ public:
 
 private:
     int device;
-    int minimum_retained_handles; 
+    int init_handles; 
 
     CUcontext primary_ctx;
 
@@ -61,13 +61,6 @@ private:
     std::mutex malloc_mutex;
     std::mutex map_mutex;
     std::unordered_map<void*, PtrMeta> page_map;
-
-    inline void check_and_replenish_handles() {
-        int available_now = worker.getAvailableHandleCount();
-        if (available_now < minimum_retained_handles) {
-            worker.requestPages(minimum_retained_handles - available_now);
-        }
-    }
 };
 
 void init_allocator(const std::string& socket_path, size_t page_size, int device_id, int min_handles = 64, size_t virtual_size = 5ULL * 1024 * 1024 * 1024 * 1024);

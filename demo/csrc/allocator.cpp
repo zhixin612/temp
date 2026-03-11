@@ -16,9 +16,9 @@ CUDAAllocator::CUDAAllocator(
         const std::string& worker_id,
         size_t page_sz, 
         int physical_device_id, 
-        int min_handles, 
+        int handles, 
         size_t virtual_size)
-    : minimum_retained_handles(min_handles),
+    : init_handles(handles),
       worker(page_sz, worker_id, physical_device_id){ 
 
     // 获取 PyTorch 当前线程绑定的逻辑设备号
@@ -30,12 +30,35 @@ CUDAAllocator::CUDAAllocator(
     DRIVER_CHECK(cuDeviceGet(&dev, this->device));
     DRIVER_CHECK(cuDevicePrimaryCtxRetain(&primary_ctx, dev));
 
-    if (minimum_retained_handles > 0) {
-        worker.requestPages(minimum_retained_handles);
-    }
+    worker.requestPages(init_handles);
 
     // 初始化 GlobalTensor 时，传入的也是安全的逻辑 ID
     global_tensor = new GlobalTensor(&worker, worker.getCachedHandles(), this->device, virtual_size);
+    
+    std::vector<int> initial_page_ids(init_handles);
+    size_t fetched_count = worker.tryGetHandles(init_handles, initial_page_ids.data());
+
+    // 将提取到的句柄提交为后台 MAP 任务
+    if (fetched_count > 0) {
+        // 必须先增加 pending 容量，防止初始化的瞬间 malloc 失败
+        global_tensor->add_pending_map_pages(fetched_count);
+
+        size_t max_batch = global_tensor->get_MAX_MAP_BATCH();
+        
+        // 按 MAX_MAP_BATCH 循环切分并提交
+        for (size_t i = 0; i < fetched_count; i += max_batch) {
+            size_t chunk_size = std::min(max_batch, fetched_count - i);
+            
+            GTTask map_task;
+            map_task.type = GTTaskType::MAP;
+            map_task.page_ids = std::vector<int>(
+                initial_page_ids.begin() + i, 
+                initial_page_ids.begin() + i + chunk_size
+            );
+            
+            global_tensor->submit_task(map_task);
+        }
+    }
 }
 
 CUDAAllocator::~CUDAAllocator() {
@@ -49,8 +72,6 @@ void* CUDAAllocator::malloc(ssize_t size, int device, cudaStream_t stream) {
     
     std::vector<int> alloc_page_ids;
     ptr = global_tensor->malloc(size, stream, alloc_page_ids);
-
-    check_and_replenish_handles();
 
     if (likely(ptr)) {
         std::lock_guard<std::mutex> map_lock(map_mutex);

@@ -102,13 +102,50 @@ void GlobalTensor::add_pending_map_pages(size_t count) {
     pending_map_pages.fetch_add(count, std::memory_order_release);
 }
 
+size_t GlobalTensor::get_available_memory() {
+    std::shared_ptr<TensorMeta> t;
+    {
+        // 抓取 switch_cv_mutex，安全获取当前正在服役的 Tensor
+        std::lock_guard<std::mutex> lock(switch_cv_mutex);
+        t = current_tensor;
+    }
+    if (!t) return 0;
+
+    size_t current_tail;
+    size_t pending_bytes;
+    uint32_t seq;
+    size_t page_sz = worker->getPageSize();
+
+    // 1. 无锁获取准确的物理余量水位线 (SeqLock)
+    do {
+        seq = worker_map_seqlock.load(std::memory_order_acquire);
+        if (seq & 1) {
+            std::this_thread::yield();
+            continue;
+        }
+        current_tail = t->tail.load(std::memory_order_acquire);
+        pending_bytes = pending_map_pages.load(std::memory_order_acquire) * page_sz;
+    } while (seq != worker_map_seqlock.load(std::memory_order_acquire));
+
+    // 2. 读取逻辑分配的指针位置
+    size_t current_head = t->head.load(std::memory_order_acquire);
+    
+    // 物理页上限
+    size_t projected_tail = current_tail + pending_bytes;
+
+    // 3. 计算真实剩余：哪怕物理页还在 pending 里，只要被 head 提前越过了，就不算“可用”了
+    return projected_tail > current_head ? (projected_tail - current_head) : 0;
+}
+
 void* GlobalTensor::malloc(size_t size, cudaStream_t stream, std::vector<int>& out_page_ids) {
     size_t alignment = 512;
     size_t page_sz = worker->getPageSize();
     
     while (true) {
         auto tensor = current_tensor;
-        size_t aligned_head = (tensor->head + alignment - 1) & ~(alignment - 1);
+
+        size_t current_head = tensor->head.load(std::memory_order_relaxed);
+        size_t aligned_head = (current_head + alignment - 1) & ~(alignment - 1);
         size_t new_head = aligned_head + size;
         
         // 1. 张量容量耗尽，触发并阻塞等待切换
@@ -125,62 +162,25 @@ void* GlobalTensor::malloc(size_t size, cudaStream_t stream, std::vector<int>& o
         }
         
         // 2. 观测存量是否足够
-        // 这里存在竞态的问题，后台map时可能会导致page足够时显示不够，向worker请求的情况
-        // 误差最多在64（一次最多map64）。但是请求的page最后都会回收，不会导致内存泄露，所以这里理论上是安全的
-        size_t current_tail = tensor->tail.load(std::memory_order_acquire);
-        size_t pending_bytes = pending_map_pages.load(std::memory_order_acquire) * page_sz;
+        size_t current_tail;
+        size_t pending_bytes;
+        uint32_t seq;
+        do {
+            seq = worker_map_seqlock.load(std::memory_order_acquire);
+            // 奇数代表 Worker 正在进行原子写入中间态，让出 CPU 等待
+            if (seq & 1) {
+                std::this_thread::yield();
+                continue;
+            }
+            current_tail = tensor->tail.load(std::memory_order_acquire);
+            pending_bytes = pending_map_pages.load(std::memory_order_acquire) * page_sz;
+        } while (seq != worker_map_seqlock.load(std::memory_order_acquire));
+        
         size_t projected_tail = current_tail + pending_bytes;
         
+        // bypass的路径应该属于控制面
         if (unlikely(projected_tail < new_head)) {
-            size_t needed_bytes = new_head - projected_tail;
-            int needed_pages = (needed_bytes + page_sz - 1) / page_sz;
-            
-            std::vector<int> batch_ids(needed_pages);
-            int fetched = worker->tryGetHandles(needed_pages, batch_ids.data());
-            
-            // 如果本地获取不够，开始向 manager 索要并自旋等待
-            if (fetched < needed_pages) {
-                int remaining = needed_pages - fetched;
-                worker->requestPages(remaining);
-                
-                int current_offset = fetched;
-                const int MAX_SPIN_RETRIES = 1000000; 
-                int spin_count = 0;
-                
-                while (remaining > 0) {
-                    size_t batch_size = worker->tryGetHandles(remaining, batch_ids.data() + current_offset);
-                    
-                    if (batch_size > 0) {
-                        remaining -= batch_size;
-                        current_offset += batch_size;
-                        spin_count = 0; 
-                    } else {
-                        spin_count++;
-                        if (spin_count % 1000 == 0) {
-                            std::this_thread::yield(); 
-                        } else {
-                            CPU_PAUSE();
-                        }
-                        if (spin_count >= MAX_SPIN_RETRIES) {
-                            // 自旋超时失败，回收已拿到的页，返回 nullptr 交给上层抛出异常
-                            if (current_offset > 0) {
-                                batch_ids.resize(current_offset); 
-                                worker->recycleHandleIds(batch_ids);
-                            }
-                            return nullptr; 
-                        }
-                    }
-                }
-            }
-            
-            // 走到这里说明 either 本地就够，or 通信求助成功拿到了所有的页
-            GTTask map_task;
-            map_task.type = GTTaskType::MAP;
-            map_task.page_ids = std::move(batch_ids);
-            worker_fetch.fetch_add(needed_pages);
-            
-            pending_map_pages.fetch_add(needed_pages, std::memory_order_release);
-            submit_task(map_task);
+            return nullptr;
         }
         
         // 3. 无锁等待后台映射推进屏障
@@ -197,7 +197,7 @@ void* GlobalTensor::malloc(size_t size, cudaStream_t stream, std::vector<int>& o
             page_ref_counts[page_id].fetch_add(1, std::memory_order_relaxed);
         }
         
-        tensor->head = new_head; 
+        tensor->head.store(new_head, std::memory_order_release);
         tensor->active_allocations.fetch_add(1, std::memory_order_relaxed);
 
         size_t target_sealed = new_head / page_sz;
@@ -325,7 +325,7 @@ void GlobalTensor::gt_worker_loop() {
         //     size_t current_tail = t->tail.load(std::memory_order_relaxed);
         //     size_t pending_pages = pending_map_pages.load(std::memory_order_relaxed);
             
-        //     size_t current_head = t->head; 
+        //     size_t current_head = t->head.load(std::memory_order_relaxed); 
         //     size_t remaining_virtual = t->capacity - current_head;
 
         //     // --- 新增：计算平均耗时 (微秒/页) ---
@@ -494,8 +494,12 @@ void GlobalTensor::gt_worker_loop() {
             // ==========================================
             
             
+            worker_map_seqlock.fetch_add(1, std::memory_order_release); // 进入奇数
+            
             t->tail.fetch_add(pages_to_map * page_sz, std::memory_order_release);
             pending_map_pages.fetch_sub(pages_to_map, std::memory_order_release);
+            
+            worker_map_seqlock.fetch_add(1, std::memory_order_release); // 恢复偶数
             
             if (pages_to_map < num_pages) {
                 GTTask remainder;
