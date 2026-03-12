@@ -242,28 +242,6 @@ void MemoryManager::start_register_server() {
 
                             static_assert(sizeof(AllocResponse) == sizeof(int) * 2, "AllocResponse size mismatch! Must be exactly 2 ints.");
                             size_t header_ints = sizeof(AllocResponse) / sizeof(int);
-                            
-                            // TODO:目前位图性能不佳，暂时没啥用，考虑后续删除
-                            // if (actual_count <= 8192) {
-                            //     // 模式 A: ID_LIST
-                            //     header.mode = AllocMode::ID_LIST;
-                            //     ctx->shm_alloc_res->push_bulk((int*)&header, 2);
-                                
-                            //     size_t s_cnt = 0;
-                            //     while (s_cnt < actual_count) {
-                            //         s_cnt += ctx->shm_alloc_res->push_bulk(assigned_buffer.data() + s_cnt, actual_count - s_cnt);
-                            //         if (s_cnt < actual_count) CPU_PAUSE();
-                            //     }
-                            // } else {
-                            //     // 模式 B: BITMAP
-                            //     header.mode = AllocMode::BITMAP;
-                            //     std::memset(ctx->shared_bitmap, 0, ctx->bitmap_size);
-                            //     for (size_t i = 0; i < actual_count; ++i) {
-                            //         int id = assigned_buffer[i];
-                            //         ctx->shared_bitmap[id >> 3] |= (1 << (id & 7));
-                            //     }
-                            //     ctx->shm_alloc_res->push_bulk((int*)&header, 2);
-                            // }
 
                             // 模式 A: ID_LIST
                             header.mode = AllocMode::ID_LIST;

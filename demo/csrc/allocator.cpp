@@ -91,26 +91,36 @@ void CUDAAllocator::free(void* ptr, size_t size, int device, cudaStream_t stream
 std::vector<std::pair<int, uint64_t>> CUDAAllocator::get_handles_and_ids(int count) {
     if (count <= 0) return {};
     
-    std::vector<int> ids(count);
-    size_t fetched = worker.tryGetHandles(count, ids.data());
+    // 第一步：核心！必须先从 GlobalTensor 的流水线里截流/裁撤出指定的句柄
+    // 这会将解绑后的句柄安全地打回给 worker 的 available_handle_ids 队列
+    size_t reclaimed = global_tensor->reclaim_to_worker(count);
+    
+    if (reclaimed == 0) return {}; // 如果实在没资源可回收，直接返回空
+
+    // 第二步：从 worker 的可用队列中提取出刚刚打回来的句柄 ID
+    std::vector<int> ids(reclaimed);
+    size_t fetched = worker.tryGetHandles(reclaimed, ids.data());
     ids.resize(fetched);
     
+    // 第三步：打包成 (ID, 句柄值) 供外部 (如 Python/IPC) 使用
     std::vector<std::pair<int, uint64_t>> result;
     result.reserve(fetched);
     
     const auto& cached_handles = worker.getCachedHandles();
     for (int id : ids) {
-        // CUmemGenericAllocationHandle 底层通常是 unsigned long long 或句柄指针
-        // 这里转为 uint64_t 以便安全穿越 pybind11 边界
-        uint64_t handle_val = static_cast<uint64_t>(cached_handles[id]);
+        // CUmemGenericAllocationHandle 在 CUDA 中通常是 unsigned long long (64位)
+        // 强制转换以确保穿过 pybind11 时类型安全
+        // 如果底层是结构体/指针，可以使用 memcpy 或 reinterpret_cast
+        uint64_t handle_val = (uint64_t)(cached_handles[id]); 
         result.push_back({id, handle_val});
     }
+    
     return result;
 }
 
 // 请求一定数量的显存，并提交 map 任务 (扩容)
-void CUDAAllocator::request_memory_and_map(int count) {
-    if (count <= 0) return;
+size_t CUDAAllocator::request_memory_and_map(int count) {
+    if (count <= 0) return -1;
     
     // 向 Manager 请求物理页
     worker.requestPages(count);
@@ -135,6 +145,8 @@ void CUDAAllocator::request_memory_and_map(int count) {
             global_tensor->submit_task(map_task);
         }
     }
+
+    return fetched;
 }
 
 // 释放一定数量的句柄并归还给 Manager (缩容)
@@ -211,10 +223,10 @@ std::vector<std::pair<int, uint64_t>> get_allocator_handles_and_ids(int count) {
     return g_allocator->get_handles_and_ids(count);
 }
 
-void request_allocator_memory_and_map(int count) {
+size_t request_allocator_memory_and_map(int count) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_allocator) throw std::runtime_error("Allocator not initialized!");
-    g_allocator->request_memory_and_map(count);
+    return g_allocator->request_memory_and_map(count);
 }
 
 void release_allocator_memory(int count) {

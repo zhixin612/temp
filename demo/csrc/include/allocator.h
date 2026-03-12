@@ -53,7 +53,7 @@ public:
     std::vector<std::pair<int, uint64_t>> get_handles_and_ids(int count);
     
     // 请求一定数量的显存，并提交 map 任务
-    void request_memory_and_map(int count);
+    size_t request_memory_and_map(int count);
     
     // 释放一定数量的句柄并彻底归还
     void release_memory(int count);
@@ -76,7 +76,7 @@ void init_allocator(const std::string& socket_path, size_t page_size, int device
 void release_allocator();
 
 std::vector<std::pair<int, uint64_t>> get_allocator_handles_and_ids(int count);
-void request_allocator_memory_and_map(int count);
+size_t request_allocator_memory_and_map(int count);
 void release_allocator_memory(int count);
 
 #endif // CUDA_ALLOCATOR_H

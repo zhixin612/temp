@@ -245,7 +245,40 @@ void Worker::pullAllocatedIdsLoop() {
 size_t Worker::tryGetHandles(int num_pages, int* out_ptr) {
     if (num_pages <= 0 || !out_ptr) return 0;
     
-    return available_handle_ids.try_dequeue_bulk(out_ptr, num_pages);
+    size_t total_collected = 0;
+    size_t target_num = static_cast<size_t>(num_pages);
+    
+    // 记录上一次成功提取到数据的时间
+    auto last_increase_time = std::chrono::steady_clock::now();
+
+    while (total_collected < target_num) {
+        size_t needed = target_num - total_collected;
+        size_t fetched = available_handle_ids.try_dequeue_bulk(out_ptr + total_collected, needed);
+
+        if (fetched > 0) {
+            total_collected += fetched;
+            
+            // 1. 达到了数量，直接返回
+            if (total_collected >= target_num) {
+                break; 
+            }
+            
+            // 数量有增加，重置超时计时器
+            last_increase_time = std::chrono::steady_clock::now();
+        } else {
+            // 没有提取到数据，检查时间
+            auto now = std::chrono::steady_clock::now();
+            auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - last_increase_time).count();
+            
+            // 2. 连续2ms没有数量增加，返回当前有的
+            if (elapsed >= 2000) {
+                break;
+            }
+            CPU_PAUSE();
+        }
+    }
+    
+    return total_collected;
 }
 
 void Worker::releasePagesById(const std::vector<int>& ids) {

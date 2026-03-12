@@ -13,14 +13,14 @@ WORKER_ID = f"worker_{uuid.uuid4().hex[:8]}"
 PAGE_SIZE = 2 * 1024 * 1024
 
 class Allocator:
-    def __init__(self, worker_id=WORKER_ID, page_size=PAGE_SIZE, min_handles=64):
+    def __init__(self, worker_id=WORKER_ID, page_size=PAGE_SIZE):
         local_rank = int(os.environ.get("LOCAL_RANK", "0"))
         cvd_str = os.environ.get("CUDA_VISIBLE_DEVICES", "0")
         physical_cards = cvd_str.split(",")
         device_id = int(physical_cards[local_rank])
         print(f"[Allocator] Initializing Global C++ Allocator for {worker_id} on device {device_id}...")
         
-        cuda_memory.init_allocator(worker_id, page_size, device_id, min_handles)
+        cuda_memory.init_allocator(worker_id, page_size, device_id)
 
     def get_pytorch_allocator(self):
         so_path = cuda_memory.__file__
@@ -34,6 +34,12 @@ class Allocator:
         except AttributeError:
             print("[Error] Your PyTorch version is too old (<2.0). Please upgrade.")
             raise
+
+    def request_pages(
+            self,
+            num: int
+    ):
+        return cuda_memory.request_memory_and_map(num)
 
     def __del__(self):
         if hasattr(cuda_memory, 'release_global_allocator'):
@@ -413,6 +419,12 @@ def main():
         print(f"[Error] Initialization failed: {e}")
         return
 
+
+
+    fetched = my_alloc_wrapper.request_pages(105 * 512)
+
+    print(f"try to request {105 * 512} pages, fetched {fetched} pages")
+
     # 一组混合大小的基础测试
     test_sizes = [
         1024,                  # 1 KB
@@ -451,7 +463,12 @@ def main():
     # 9. 性能延迟基准测试
     test_allocation_latency(warmup=0, iterations=100, gap=0.5)
 
-    time.sleep(1)
+    # 10. 测试获取句柄
+    handle = cuda_memory.get_handles_and_ids(10)
+    print(handle)
+
+    # 11. 测试环状tensor不会出bug
+    test_allocation_latency(warmup=0, iterations=1000, gap=1)
     
 
 if __name__ == "__main__":
