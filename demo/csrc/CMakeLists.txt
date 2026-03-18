@@ -12,8 +12,7 @@ find_package(Torch REQUIRED)
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 
-add_executable(server memory_manager.cu)
-# add_executable(client memory_client.cu)
+add_executable(server memory_manager.cpp)
 
 target_link_libraries(server PRIVATE "${TORCH_LIBRARIES}" CUDA::cuda_driver zmq rt)
 # target_link_libraries(client PRIVATE "${TORCH_LIBRARIES}" CUDA::cuda_driver)

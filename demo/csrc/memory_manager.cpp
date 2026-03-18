@@ -25,12 +25,10 @@ MemoryManager::ClientContext::~ClientContext() {
     if (shm_alloc_res) munmap(shm_alloc_res, sizeof(IpcUtils::SPSCRingBuffer));
     if (shm_free_req) munmap(shm_free_req, sizeof(IpcUtils::SPSCRingBuffer));
     if (shm_alloc_req) munmap(shm_alloc_req, sizeof(IpcUtils::SPSCRingBuffer));
-    if (shared_bitmap) munmap(shared_bitmap, bitmap_size);
     
     shm_unlink(shm_alloc_res_name.c_str());
     shm_unlink(shm_free_req_name.c_str());
     shm_unlink(shm_alloc_req_name.c_str());
-    shm_unlink(shm_bitmap_name.c_str()); 
 }
 
 MemoryManager::MemoryManager(int num, size_t size, int device_id) 
@@ -117,7 +115,6 @@ void MemoryManager::start_register_server() {
         std::string shm_alloc_res_name = IpcUtils::generate_random_shm_name("/shm_alloc_res_"); // PUSH manager返回一定数量的page
         std::string shm_free_req_name = IpcUtils::generate_random_shm_name("/shm_free_req_"); // PULL for manager，回收page
         std::string shm_alloc_req_name = IpcUtils::generate_random_shm_name("/shm_alloc_req_"); // PULL manager接收请求数量
-        std::string shm_bitmap_name = IpcUtils::generate_random_shm_name("/shm_bitmap_");
         std::string hb_ipc = IpcUtils::generate_random_ipc_addr("ipc:///tmp/hb_");
 
         // --- B. 物理创建并映射所有资源 (在发送配置给 Worker 之前) ---
@@ -141,8 +138,6 @@ void MemoryManager::start_register_server() {
         ctx->shm_alloc_res_name = shm_alloc_res_name;
         ctx->shm_free_req_name  = shm_free_req_name;
         ctx->shm_alloc_req_name = shm_alloc_req_name;
-        ctx->shm_bitmap_name    = shm_bitmap_name;
-        ctx->bitmap_size        = bitmap_size;
 
         try {
             // 1. 分配并初始化 3 个环形队列
@@ -155,10 +150,6 @@ void MemoryManager::start_register_server() {
             ctx->shm_alloc_req = (IpcUtils::SPSCRingBuffer*)create_and_init_shm(shm_alloc_req_name, sizeof(IpcUtils::SPSCRingBuffer));
             new (ctx->shm_alloc_req) IpcUtils::SPSCRingBuffer();
 
-            // 2. 分配并清空位图
-            ctx->shared_bitmap = (uint8_t*)create_and_init_shm(shm_bitmap_name, bitmap_size);
-            std::memset(ctx->shared_bitmap, 0, bitmap_size);
-
         } catch (const std::exception& e) {
             LOGE("Critical resource creation failed: %s", e.what());
             continue; 
@@ -166,8 +157,7 @@ void MemoryManager::start_register_server() {
 
         // --- C. 只有资源全部 Ready 后，才发送通知给 Worker ---
         std::string config = temp_uds + "," + shm_alloc_res_name + "," + 
-                             shm_free_req_name + "," + shm_alloc_req_name + "," + 
-                             shm_bitmap_name + "," + hb_ipc;
+                             shm_free_req_name + "," + shm_alloc_req_name + "," + hb_ipc;
         
         rep_socket.send(zmq::buffer(config), zmq::send_flags::none);
         
@@ -229,6 +219,7 @@ void MemoryManager::start_register_server() {
                 // 容量开到物理上限，杜绝越界
                 std::vector<int> assigned_buffer(all_pages.size()); 
                 int alloc_count;
+                const size_t max_send = 16384;
 
                 while (ctx->active.load() && running.load()) {
                     if (ctx->shm_alloc_req->pop(alloc_count)) {
@@ -238,20 +229,22 @@ void MemoryManager::start_register_server() {
                         
                         if (actual_count > 0) {
                             AllocResponse header;
-                            header.count = (int)actual_count;
 
                             static_assert(sizeof(AllocResponse) == sizeof(int) * 2, "AllocResponse size mismatch! Must be exactly 2 ints.");
                             size_t header_ints = sizeof(AllocResponse) / sizeof(int);
 
                             // 模式 A: ID_LIST
                             header.mode = AllocMode::ID_LIST;
+                            header.count = actual_count;
                             ctx->shm_alloc_res->push_bulk((int*)&header, header_ints);
                             
                             // 1. 修复死循环：加入活跃状态检查
                             size_t s_cnt = 0;
                             while (s_cnt < actual_count && ctx->active.load() && running.load()) {
-                                s_cnt += ctx->shm_alloc_res->push_bulk(assigned_buffer.data() + s_cnt, actual_count - s_cnt);
-                                if (s_cnt < actual_count) CPU_PAUSE();
+                                size_t chunk_size = std::min<size_t>(actual_count - s_cnt, max_send);
+                                size_t pushed = ctx->shm_alloc_res->push_bulk(assigned_buffer.data() + s_cnt, chunk_size);
+                                s_cnt += pushed;
+                                if (pushed < chunk_size) CPU_PAUSE();
                             }
 
                             // 2. 修复记账泄漏：使用统一的 flag 判断是否成功挂载到上下文中
@@ -276,10 +269,6 @@ void MemoryManager::start_register_server() {
                             } else {
                                 LOGI("worker %s PUSH: successfully dispatched %zu pages", ctx->identity.c_str(), actual_count);
                             }
-                        } else {
-                            // 没有page
-                            // TODO:缺少一个没有page时返回信号的逻辑
-                            LOGI("worker %s PUSH: pool is currently empty, dispatched 0 pages", ctx->identity.c_str());
                         }
                     } else {
                         CPU_PAUSE();
@@ -291,7 +280,7 @@ void MemoryManager::start_register_server() {
             ctx->heartbeat_thread = std::thread([this, hb_ipc, ctx, worker_id]() {
                 zmq::socket_t hb_sock(zmq_ctx, zmq::socket_type::rep);
                 hb_sock.bind(hb_ipc);
-                hb_sock.set(zmq::sockopt::rcvtimeo, 30000); 
+                hb_sock.set(zmq::sockopt::rcvtimeo, 60000); 
                 
                 while (ctx->active.load() && running.load()) {
                     zmq::message_t msg;

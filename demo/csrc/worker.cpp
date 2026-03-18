@@ -63,10 +63,6 @@ Worker::~Worker() {
     unmap_shm(shm_free_req_to_mgr);
     unmap_shm(shm_alloc_req_to_mgr);
 
-    if (shared_bitmap) {
-        munmap(shared_bitmap, bitmap_size);
-    }
-
     for (auto& handle : cached_handles) {
         cuMemRelease(handle);
     }
@@ -100,10 +96,10 @@ void Worker::connectToServer() {
     std::string config = reply.to_string();
     
     auto parts = split_config(config, ',');
-    if (parts.size() < 6) throw std::runtime_error("Invalid config from Manager");
+    if (parts.size() < 5) throw std::runtime_error("Invalid config from Manager");
 
     std::string uds_path = parts[0];
-    std::string hb_ipc_addr = parts[5];
+    std::string hb_ipc_addr = parts[4];
 
     // 2. 映射 3 个共享内存队列
     auto map_shm = [](const std::string& name) -> IpcUtils::SPSCRingBuffer* {
@@ -126,6 +122,9 @@ void Worker::connectToServer() {
         throw;
     }
 
+    // start heartbeat_thread, prevent fd import costs too much time to timeout 
+    heartbeat_thread = std::thread(&Worker::heartbeatLoop, this, hb_ipc_addr);
+
     // 3. UDS 握手同步 FD 和页数
     int sock = socket(AF_UNIX, SOCK_STREAM, 0);
     struct sockaddr_un addr;
@@ -145,6 +144,8 @@ void Worker::connectToServer() {
     std::vector<int> fds = IpcUtils::receive_fds(sock, this->total_pages);
     close(sock);
 
+    auto st = std::chrono::high_resolution_clock::now();
+
     // 4. 导入 CUDA 句柄
     cached_handles.clear();
     cached_handles.reserve(this->total_pages); 
@@ -156,23 +157,14 @@ void Worker::connectToServer() {
         close(fds[i]); 
     }
 
-    // 5. 映射位图
-    this->bitmap_size = (this->total_pages + 7) / 8;
-    int b_fd = shm_open(parts[4].c_str(), O_RDONLY, 0666);
-    if (b_fd < 0) throw std::runtime_error("shm_open failed for bitmap: " + parts[4]);
-
-    void* b_ptr = mmap(0, this->bitmap_size, PROT_READ, MAP_SHARED, b_fd, 0);
-    close(b_fd);
-
-    if (b_ptr == MAP_FAILED) throw std::runtime_error("mmap failed for bitmap");
-    this->shared_bitmap = (uint8_t*)b_ptr;
-    this->shm_bitmap_name = parts[4]; 
+    auto ed = std::chrono::high_resolution_clock::now();
+    auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(ed - st).count();
 
     // 6. 启动异步线程
-    heartbeat_thread = std::thread(&Worker::heartbeatLoop, this, hb_ipc_addr);
+    
     pull_thread = std::thread(&Worker::pullAllocatedIdsLoop, this);
     
-    LOGI("Worker connected. Total pages: %d, Bitmap size: %zu bytes", total_pages, bitmap_size);
+    LOGI("Worker connected. Total pages: %d. Import all handles cost %ld", total_pages, elapsed);
 }
 
 // ---------------------------------------------------------
@@ -196,7 +188,7 @@ void Worker::pullAllocatedIdsLoop() {
         size_t header_ints = sizeof(AllocResponse) / sizeof(int);
 
         // 尝试从 Manager 读取分配响应
-        if (shm_alloc_res_from_mgr->pop_bulk((int*)&header, header_ints)) {
+        if (shm_alloc_res_from_mgr->pop_bulk((int*)&header, header_ints) == header_ints) {
             if (header.mode == AllocMode::ID_LIST) {
                 size_t to_fetch = header.count;
                 size_t fetched = 0;
@@ -212,28 +204,6 @@ void Worker::pullAllocatedIdsLoop() {
                     }
                 }
             } 
-            // bitmap的代码逻辑没有检查，打算后续删除bitmap的逻辑
-            else if (header.mode == AllocMode::BITMAP) {
-                if (this->shared_bitmap == nullptr) {
-                    LOGE("Critical: shared_bitmap is NULL during BITMAP mode!");
-                    continue;
-                }
-                uint64_t* bitmap_u64 = (uint64_t*)this->shared_bitmap;
-                size_t u64_cnt = (this->total_pages + 63) / 64;
-                std::vector<int> batch_ids;
-                
-                for (size_t i = 0; i < u64_cnt; ++i) {
-                    uint64_t word = bitmap_u64[i];
-                    while (word != 0) {
-                        int bit_idx = __builtin_ctzll(word);
-                        batch_ids.push_back(i * 64 + bit_idx);
-                        word &= (word - 1);
-                    }
-                }
-                if (!batch_ids.empty()) {
-                    available_handle_ids.enqueue_bulk(batch_ids.data(), batch_ids.size());
-                }
-            }
         } else {
             // 如果队列空了，退让 CPU
             CPU_PAUSE(); 
@@ -270,11 +240,11 @@ size_t Worker::tryGetHandles(int num_pages, int* out_ptr) {
             auto now = std::chrono::steady_clock::now();
             auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - last_increase_time).count();
             
-            // 2. 连续2ms没有数量增加，返回当前有的
-            if (elapsed >= 2000) {
+            // 2. 连续 5ms 没有数量增加，返回当前有的
+            if (elapsed >= 10000) {
                 break;
             }
-            CPU_PAUSE();
+            // CPU_PAUSE();
         }
     }
     

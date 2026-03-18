@@ -52,12 +52,7 @@ private:
     IpcUtils::SPSCRingBuffer* shm_alloc_res_from_mgr = nullptr; 
     IpcUtils::SPSCRingBuffer* shm_free_req_to_mgr = nullptr;    
     IpcUtils::SPSCRingBuffer* shm_alloc_req_to_mgr = nullptr;   
-
-    uint8_t* shared_bitmap = nullptr; 
-    size_t bitmap_size = 0;
     int total_pages = 0;
-
-    std::string shm_bitmap_name;
 
     std::vector<CUmemGenericAllocationHandle> cached_handles;
     moodycamel::ConcurrentQueue<int> available_handle_ids;
