@@ -217,7 +217,7 @@ void release_allocator() {
     }
 }
 
-std::vector<std::pair<int, uint64_t>> get_allocator_handles_and_ids(int count) {
+std::vector<std::pair<int, uint64_t>> get_allocator_ids_and_handles(int count) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_allocator) throw std::runtime_error("Allocator not initialized!");
     return g_allocator->get_handles_and_ids(count);
@@ -233,4 +233,34 @@ void release_allocator_memory(int count) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_allocator) throw std::runtime_error("Allocator not initialized!");
     g_allocator->release_memory(count);
+}
+
+uint64_t reserve_virtual_memory(size_t size) {
+    CUdeviceptr v_addr = 0;
+    DRIVER_CHECK(cuMemAddressReserve(&v_addr, size, 0, 0, 0));
+    return static_cast<uint64_t>(v_addr);
+}
+
+void map_physical_handle(uint64_t v_addr_offset, uint64_t handle_val, size_t size) {
+    CUmemGenericAllocationHandle handle = static_cast<CUmemGenericAllocationHandle>(handle_val);
+    CUdeviceptr ptr = static_cast<CUdeviceptr>(v_addr_offset);
+
+    // 映射物理句柄到虚拟地址
+    DRIVER_CHECK(cuMemMap(ptr, size, 0, handle, 0));
+
+    // 获取当前设备并设置读写权限
+    int device = 0;
+    cudaGetDevice(&device);
+    
+    CUmemAccessDesc accessDesc = {};
+    accessDesc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    accessDesc.location.id = device;
+    accessDesc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+
+    DRIVER_CHECK(cuMemSetAccess(ptr, size, &accessDesc, 1));
+}
+
+void unmap_physical_handle(uint64_t v_addr_offset, size_t size) {
+    CUdeviceptr ptr = static_cast<CUdeviceptr>(v_addr_offset);
+    DRIVER_CHECK(cuMemUnmap(ptr, size));
 }

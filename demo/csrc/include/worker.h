@@ -38,7 +38,7 @@ public:
     const std::vector<CUmemGenericAllocationHandle>& getCachedHandles() const { return cached_handles; }
 
 private:
-    void connectToServer();
+    void connectToServer(int physical_device);
     void heartbeatLoop(const std::string& hb_addr);
     // 后台常驻线程，负责静默接收 Manager 分配的 ID 并压入 available_handle_ids
     void pullAllocatedIdsLoop();

@@ -34,7 +34,7 @@ library_dirs = [os.path.join(CUDA_HOME, 'lib64')]
 
 ext_modules = [
     Extension(
-        'cuda_memory',
+        'cuda_memory.memory_api',
         sources=sources,
         include_dirs=include_dirs,
         library_dirs=library_dirs,
@@ -72,6 +72,7 @@ class CUDA_BuildExt(build_ext):
 setup(
     name='cuda_memory',
     version='0.1',
+    packages=['cuda_memory'],
     ext_modules=ext_modules,
     cmdclass={'build_ext': CUDA_BuildExt},
     setup_requires=['pybind11>=2.5.0'],

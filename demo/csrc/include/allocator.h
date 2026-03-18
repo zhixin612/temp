@@ -75,8 +75,12 @@ private:
 void init_allocator(const std::string& socket_path, size_t page_size, int device_id, size_t virtual_size = 5ULL * 1024 * 1024 * 1024 * 1024);
 void release_allocator();
 
-std::vector<std::pair<int, uint64_t>> get_allocator_handles_and_ids(int count);
+std::vector<std::pair<int, uint64_t>> get_allocator_ids_and_handles(int count);
 size_t request_allocator_memory_and_map(int count);
 void release_allocator_memory(int count);
+
+uint64_t reserve_virtual_memory(size_t size);
+void map_physical_handle(uint64_t v_addr_offset, uint64_t handle, size_t size);
+void unmap_physical_handle(uint64_t v_addr_offset, size_t size);
 
 #endif // CUDA_ALLOCATOR_H

@@ -8,42 +8,7 @@ import time
 import uuid
 import statistics
 import random
-
-WORKER_ID = f"worker_{uuid.uuid4().hex[:8]}"
-PAGE_SIZE = 2 * 1024 * 1024
-
-class Allocator:
-    def __init__(self, worker_id=WORKER_ID, page_size=PAGE_SIZE):
-        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-        cvd_str = os.environ.get("CUDA_VISIBLE_DEVICES", "0")
-        physical_cards = cvd_str.split(",")
-        device_id = int(physical_cards[local_rank])
-        print(f"[Allocator] Initializing Global C++ Allocator for {worker_id} on device {device_id}...")
-        
-        cuda_memory.init_allocator(worker_id, page_size, device_id)
-
-    def get_pytorch_allocator(self):
-        so_path = cuda_memory.__file__
-        print(f"[Allocator] Loading symbols from: {so_path}")
-        try:
-            return torch.cuda.memory.CUDAPluggableAllocator(
-                so_path, 
-                "my_malloc", 
-                "my_free"
-            )
-        except AttributeError:
-            print("[Error] Your PyTorch version is too old (<2.0). Please upgrade.")
-            raise
-
-    def request_pages(
-            self,
-            num: int
-    ):
-        return cuda_memory.request_memory_and_map(num)
-
-    def __del__(self):
-        if hasattr(cuda_memory, 'release_global_allocator'):
-            cuda_memory.release_allocator()
+from cuda_memory import Allocator
 
 def format_size(bytes_size):
     for unit in ['B', 'KB', 'MB', 'GB']:
@@ -407,21 +372,7 @@ def test_allocation_latency(warmup=10, iterations=100, gap=0.1):
 def main():
     print("--- PyTorch Pluggable Allocator Mixed Workload Test ---")
     
-    try:
-        my_alloc_wrapper = Allocator()
-        torch_alloc = my_alloc_wrapper.get_pytorch_allocator()
-        
-        print("[Py] Swapping allocator...")
-        torch.cuda.memory.change_current_allocator(torch_alloc)
-        print("[Py] Success!")
-        
-    except Exception as e:
-        print(f"[Error] Initialization failed: {e}")
-        return
-
-
-
-    fetched = my_alloc_wrapper.request_pages(105 * 512)
+    fetched = cuda_memory.request_handles_and_map(105 * 512)
 
     print(f"try to request {105 * 512} pages, fetched {fetched} pages")
 

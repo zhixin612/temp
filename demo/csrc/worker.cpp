@@ -28,7 +28,7 @@ std::vector<std::string> split_config(const std::string& s, char delimiter) {
 
 Worker::Worker(size_t page_sz, const std::string& id, int physical_device_id) 
     // Worker 内部的 this->device 保存物理 ID，专供 connectToServer 拼接 UDS 路径
-    : pageSize(page_sz), identity(id), running(true), zmq_ctx(1), device(physical_device_id) {
+    : pageSize(page_sz), identity(id), running(true), zmq_ctx(1) {
     
     signal(SIGPIPE, SIG_IGN);
 
@@ -39,6 +39,7 @@ Worker::Worker(size_t page_sz, const std::string& id, int physical_device_id)
     if (!ctx) {
         int logical_device = 0;
         cudaGetDevice(&logical_device); // 获取相对编号
+        device = logical_device;
         
         CUdevice dev;
         cuDeviceGet(&dev, logical_device); // 使用相对编号获取设备
@@ -47,7 +48,7 @@ Worker::Worker(size_t page_sz, const std::string& id, int physical_device_id)
     }
 
     // 这里内部依然使用 this->device (物理 ID 4) 去连 ZMQ 和 UDS，完美对接！
-    connectToServer();
+    connectToServer(physical_device_id);
 }
 
 Worker::~Worker() {
@@ -71,7 +72,7 @@ Worker::~Worker() {
     LOGI("Worker %s successfully destroyed.", identity.c_str());
 }
 
-void Worker::connectToServer() {
+void Worker::connectToServer(int physical_device) {
     // 1. ZMQ 注册握手
     zmq::socket_t reg_socket(zmq_ctx, zmq::socket_type::req);
     
@@ -80,7 +81,7 @@ void Worker::connectToServer() {
     reg_socket.set(zmq::sockopt::rcvtimeo, 3000); 
 
     std::string endpoint = "ipc:///tmp/kvcached_register_public_device" 
-        + std::to_string(device) + ".ipc";
+        + std::to_string(physical_device) + ".ipc";
     reg_socket.connect(endpoint);
     reg_socket.send(zmq::buffer(identity), zmq::send_flags::none);
 
@@ -90,7 +91,7 @@ void Worker::connectToServer() {
     
     // 检查是否超时并抛出异常
     if (!res) {
-        throw std::runtime_error("[Worker Error] Registration timeout! Server not running on device " + std::to_string(device));
+        throw std::runtime_error("[Worker Error] Registration timeout! Server not running on device " + std::to_string(physical_device));
     }
     
     std::string config = reply.to_string();
