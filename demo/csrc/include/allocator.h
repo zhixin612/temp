@@ -12,6 +12,7 @@
 #include <thread>
 #include <vector>
 #include <memory>
+#include <torch/extension.h>
 
 #include "concurrentqueue.h"
 #include "global_tensor.h"
@@ -49,20 +50,26 @@ public:
     void* malloc(ssize_t size, int device, cudaStream_t stream);
     void free(void* ptr, size_t size, int device, cudaStream_t stream);
 
-    // 返回若干个句柄及其 ID
     std::vector<std::pair<int, uint64_t>> get_handles_and_ids(int count);
-    
-    // 请求一定数量的显存，并提交 map 任务
     size_t request_memory_and_map(int count);
-    
-    // 释放一定数量的句柄并彻底归还
     void release_memory(int count);
+
+    inline int get_device() { return device; }
+    inline size_t get_page_size() { return page_size; }
+    inline CUmemGenericAllocationHandle get_zero_page_handle() { return zero_page_handle; }
+    inline void set_kv_cache_base_addr(uint64_t addr) { kv_cache_base_addr = addr; }
+    inline uint64_t get_kv_cache_base_addr() { return kv_cache_base_addr; }
+
 
 private:
     int device;
     int init_handles; 
+    size_t page_size; 
 
     CUcontext primary_ctx;
+    int zero_page_id;
+    CUmemGenericAllocationHandle zero_page_handle; 
+    uint64_t kv_cache_base_addr;
 
     Worker worker;
     GlobalTensor* global_tensor;
@@ -79,8 +86,8 @@ std::vector<std::pair<int, uint64_t>> get_allocator_ids_and_handles(int count);
 size_t request_allocator_memory_and_map(int count);
 void release_allocator_memory(int count);
 
-uint64_t reserve_virtual_memory(size_t size);
-void map_physical_handle(uint64_t v_addr_offset, uint64_t handle, size_t size);
+std::vector<at::Tensor> reserve_kv_virtual_memory(size_t size, size_t itemsize, int num_layers, int blocks_dim_idx);
+void map_physical_handles(const std::vector<uint64_t>& offsets, const std::vector<uint64_t>& handle_vals, size_t size);
 void unmap_physical_handle(uint64_t v_addr_offset, size_t size);
 
 #endif // CUDA_ALLOCATOR_H

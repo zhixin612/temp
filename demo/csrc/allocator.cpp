@@ -17,23 +17,51 @@ CUDAAllocator::CUDAAllocator(
         size_t page_sz, 
         int physical_device_id, 
         size_t virtual_size)
-    : worker(page_sz, worker_id, physical_device_id){ 
+    : worker(page_sz, worker_id, physical_device_id), page_size(page_sz) { 
 
-    // 获取 PyTorch 当前线程绑定的逻辑设备号
     int logical_device = 0;
     cudaGetDevice(&logical_device);
-    this->device = logical_device; // Allocator 和 GlobalTensor 后续所有操作都只用逻辑 ID
+    this->device = logical_device;
 
     CUdevice dev;
     DRIVER_CHECK(cuDeviceGet(&dev, this->device));
     DRIVER_CHECK(cuDevicePrimaryCtxRetain(&primary_ctx, dev));
 
-    // 初始化 GlobalTensor 时，传入的也是安全的逻辑 ID
+    worker.requestPages(1);
+    std::vector<int> zero_id(1);
+    size_t fetched = worker.tryGetHandles(1, zero_id.data());
+    if (fetched != 1) {
+        throw std::runtime_error("Failed to get zero_page handle from Worker.");
+    }
+    zero_page_id = zero_id[0];
+    zero_page_handle = worker.getCachedHandles()[zero_page_id];
+    
+    // 从 worker 的缓存中提取句柄
+    const auto& cached_handles = worker.getCachedHandles();
+    zero_page_handle = cached_handles[zero_id[0]];
+
+    // 临时映射并清零 zero_page
+    CUdeviceptr temp_ptr;
+    DRIVER_CHECK(cuMemAddressReserve(&temp_ptr, page_size, 0, 0, 0));
+    DRIVER_CHECK(cuMemMap(temp_ptr, page_size, 0, zero_page_handle, 0));
+    
+    CUmemAccessDesc access_desc = {};
+    access_desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access_desc.location.id = this->device;
+    access_desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    
+    DRIVER_CHECK(cuMemSetAccess(temp_ptr, page_size, &access_desc, 1));
+    DRIVER_CHECK(cuMemsetD8(temp_ptr, 0, page_size)); 
+    
+    DRIVER_CHECK(cuMemUnmap(temp_ptr, page_size));
+    DRIVER_CHECK(cuMemAddressFree(temp_ptr, page_size));
+
     global_tensor = new GlobalTensor(&worker, worker.getCachedHandles(), this->device, virtual_size);
 }
 
 CUDAAllocator::~CUDAAllocator() {
     delete global_tensor;
+    worker.releasePagesById({zero_page_id});
 }
 
 void* CUDAAllocator::malloc(ssize_t size, int device, cudaStream_t stream) {
@@ -235,20 +263,60 @@ void release_allocator_memory(int count) {
     g_allocator->release_memory(count);
 }
 
-uint64_t reserve_virtual_memory(size_t size) {
+std::vector<at::Tensor> reserve_kv_virtual_memory(size_t size, size_t itemsize, int num_layers, int blocks_dim_idx) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_allocator) {
+        throw std::runtime_error("Allocator not initialized!");
+    }
+
+    size_t layer_bytes = size * itemsize;
+    size_t total_bytes = layer_bytes * num_layers;
+    size_t page_sz = g_allocator->get_page_size();
+    
+    if (total_bytes % page_sz != 0) {
+        throw std::runtime_error("Requested total kv virtual memory size must be a multiple of page_size.");
+    }
+
     CUdeviceptr v_addr = 0;
-    DRIVER_CHECK(cuMemAddressReserve(&v_addr, size, 0, 0, 0));
-    return static_cast<uint64_t>(v_addr);
+    DRIVER_CHECK(cuMemAddressReserve(&v_addr, total_bytes, 0, 0, 0));
+
+    CUmemGenericAllocationHandle zero_handle = g_allocator->get_zero_page_handle();
+    int device = g_allocator->get_device();
+
+    // 将虚拟内存空间全部 map 到同一个 zero_page 物理句柄上
+    for (size_t offset = 0; offset < total_bytes; offset += page_sz) {
+        DRIVER_CHECK(cuMemMap(v_addr + offset, page_sz, 0, zero_handle, 0));
+    }
+
+    // 设置访问权限
+    CUmemAccessDesc access_desc = {};
+    access_desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access_desc.location.id = device;
+    access_desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    DRIVER_CHECK(cuMemSetAccess(v_addr, total_bytes, &access_desc, 1));
+
+    // 记录首地址和 blocks_dim_idx
+    g_allocator->set_kv_cache_base_addr(v_addr);
+
+    // 构建 Tensor 列表 (返回 1D byte tensors，可在 Python 侧进行 .view(dtype) 和 .view(shape))
+    auto options = torch::TensorOptions().device(torch::kCUDA, device).dtype(torch::kByte);
+    std::vector<at::Tensor> layer_tensors;
+    layer_tensors.reserve(num_layers);
+
+    for (int i = 0; i < num_layers; ++i) {
+        void* ptr = reinterpret_cast<void*>(v_addr + i * layer_bytes);
+        // 传入空 deleter 避免 PyTorch 释放这块底层虚拟内存
+        layer_tensors.push_back(torch::from_blob(ptr, {static_cast<int64_t>(layer_bytes)}, [](void*){}, options));
+    }
+
+    return layer_tensors;
 }
 
-void map_physical_handle(uint64_t v_addr_offset, uint64_t handle_val, size_t size) {
-    CUmemGenericAllocationHandle handle = static_cast<CUmemGenericAllocationHandle>(handle_val);
-    CUdeviceptr ptr = static_cast<CUdeviceptr>(v_addr_offset);
+void map_physical_handles(const std::vector<uint64_t>& offsets, const std::vector<uint64_t>& handle_vals, size_t size) {
+    if (offsets.size() != handle_vals.size()) {
+        throw std::invalid_argument("The number of offsets must match the number of handles.");
+    }
 
-    // 映射物理句柄到虚拟地址
-    DRIVER_CHECK(cuMemMap(ptr, size, 0, handle, 0));
-
-    // 获取当前设备并设置读写权限
     int device = 0;
     cudaGetDevice(&device);
     
@@ -257,7 +325,20 @@ void map_physical_handle(uint64_t v_addr_offset, uint64_t handle_val, size_t siz
     accessDesc.location.id = device;
     accessDesc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
 
-    DRIVER_CHECK(cuMemSetAccess(ptr, size, &accessDesc, 1));
+    for (size_t i = 0; i < offsets.size(); ++i) {
+        // g_allocator 可能是指针或对象，请根据你的实际声明调整为 -> 或 .
+        CUdeviceptr ptr = static_cast<CUdeviceptr>(g_allocator->get_kv_cache_base_addr() + offsets[i]);
+        CUmemGenericAllocationHandle handle = static_cast<CUmemGenericAllocationHandle>(handle_vals[i]);
+
+        // 1. 解除现有映射
+        DRIVER_CHECK(cuMemUnmap(ptr, size));
+
+        // 2. 映射新的物理句柄
+        DRIVER_CHECK(cuMemMap(ptr, size, 0, handle, 0));
+
+        // 3. 重新设置访问权限
+        DRIVER_CHECK(cuMemSetAccess(ptr, size, &accessDesc, 1));
+    }
 }
 
 void unmap_physical_handle(uint64_t v_addr_offset, size_t size) {

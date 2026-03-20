@@ -1,5 +1,8 @@
+import math
 import os
-from typing import Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
+
+import torch
 
 # 导入子模块
 from .Allocator import Allocator
@@ -56,9 +59,63 @@ allocator: Allocator = get_allocator()
 
 # ============ 便捷函数（直接操作单例） ============
 
-def reserve(size: int) -> int:
-    """预留虚拟内存"""
-    return allocator.reserve_virtual_memory(size)
+def reserve(self,
+            kv_cache_shape: Tuple[int, ...], # (2, num_blocks, block_size, num_kv_heads, head_size)
+            block_size: int,
+            dtype: torch.dtype,
+            device: str,
+            num_layers: int
+) -> int:
+    num_kv = 2
+
+    if len(kv_cache_shape) <= 3 or kv_cache_shape[0] != num_kv or kv_cache_shape[2] != block_size:
+        raise ValueError(f"Unsupported kv cache shape: {kv_cache_shape}")
+
+    # FlashAttn (num_kv, num_blocks, block_size, num_heads, head_size)
+    if kv_cache_shape[0] == num_kv:
+        blocks_dim_idx = 1
+    # FlashInfer (num_blocks, num_kv, block_size, num_heads, head_size)
+    elif kv_cache_shape[1] == num_kv:
+        blocks_dim_idx = 0
+    else:
+        raise ValueError(f"Unsupported kv cache shape: {kv_cache_shape}")
+
+    required_blocks = kv_cache_shape[blocks_dim_idx]
+
+    assert torch.cuda.is_available(), "CUDA is not available."
+
+    # 总显存
+    gpu_mem_bytes = torch.cuda.get_device_properties(device).total_memory
+    # 总显存分到每一层和kv（2），每部分有多少
+    gpu_mem_bytes_per_layer_k_or_v = gpu_mem_bytes // num_layers // num_kv
+    # 圆整到2MB
+    page_size = Config.get("page_size")
+    gpu_mem_bytes_per_layer_k_or_v = (gpu_mem_bytes_per_layer_k_or_v // page_size) * page_size
+
+    # 每个block的内存（block_size * num_kv_heads * head_size * byte_size）
+    block_mem_bytes = math.prod(kv_cache_shape[2:]) * dtype.itemsize
+    # 每层可用的block数量
+    num_blocks_per_layer = gpu_mem_bytes_per_layer_k_or_v // block_mem_bytes
+    
+    if required_blocks > num_blocks_per_layer:
+        import warnings
+        warnings.warn(
+            f"警告：需要 {required_blocks} 个块，但每层仅有 {num_blocks_per_layer} 个可用块。"
+        )
+
+    size = gpu_mem_bytes_per_layer_k_or_v * num_kv
+    raw_kv_tensors = allocator.reserve_kv_virtual_memory(size, dtype.itemsize, num_layers, blocks_dim_idx)
+    
+    actual_kvcache_shape: List[int] = list(kv_cache_shape)
+    actual_kvcache_shape[blocks_dim_idx] = required_blocks
+    
+    layer_num_eles = math.prod(actual_kvcache_shape)
+    
+    kv_tensors = [
+        raw_t.view(dtype=dtype)[:layer_num_eles].view(*actual_kvcache_shape)
+        for raw_t in raw_kv_tensors
+    ]
+    return kv_tensors
 
 def map_handle(v_addr_offset: int, handle: int, size: int):
     """映射物理句柄到虚拟地址"""
@@ -78,3 +135,12 @@ def release_memory(count: int):
 
 def request_handles_and_map(count: int) :
     return allocator.request_handle_and_map(count)
+
+def set_block_size_bytes(size: int):
+    allocator.set_block_size_bytes(size)
+
+def get_block_size_bytes() -> int:
+    return allocator.get_block_size_bytes()
+
+def allocate_virtual_tensor(size):
+    return allocator.allocate_virtual_tensor(size)

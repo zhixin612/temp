@@ -24,13 +24,18 @@ PYBIND11_MODULE(memory_api, m) {
           py::arg("count"), 
           "Reclaim a specified number of handles from the allocator and release them back to Manager");
           
-    m.def("reserve_virtual_memory", &reserve_virtual_memory, 
+    m.def("reserve_kv_virtual_memory", &reserve_kv_virtual_memory, 
           py::arg("size"), 
-          "Reserve continuous virtual memory address space, returning the start pointer as uint64");
+          py::arg("itemsize"), 
+          py::arg("num_layers"), 
+          py::arg("blocks_dim_idx"), 
+          "Reserve continuous virtual memory address space and return a list of tensors for each layer.");
 
-    m.def("map_physical_handle", &map_physical_handle, 
-          py::arg("v_addr_offset"), py::arg("handle"), py::arg("size"), 
-          "Map a physical handle to a specific virtual address offset and set RW access");
+    m.def("map_physical_handles", &map_physical_handles, 
+          py::arg("offsets"), 
+          py::arg("handle_vals"), 
+          py::arg("size"), 
+          "Map multiple physical handles to their corresponding virtual memory offsets.");
 
     m.def("unmap_physical_handle", &unmap_physical_handle, 
           py::arg("v_addr_offset"), py::arg("size"), 

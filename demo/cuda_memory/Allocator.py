@@ -2,7 +2,6 @@ import torch
 import cuda_memory
 from typing import Optional, Dict, Any
 
-from .utils import generate_worker_id, get_true_physical_device
 from .config import Config
 from . import memory_api
 
@@ -19,14 +18,9 @@ class Allocator:
     ):
         Allocator._instance_count += 1
         
-        # 生成 worker_id
-        self.worker_id = generate_worker_id()
-        
-        device_id = get_true_physical_device()
-        
         # 记录初始化信息
         self._init_config = {
-            "worker_id": self.worker_id,
+            "worker_id": worker_id,
             "page_size": page_size,
             "device_id": device_id,
             "virtual_size": virtual_size,
@@ -34,17 +28,18 @@ class Allocator:
         }
         
         print(f"[Allocator] Initializing")
-        print(f"  Worker ID: {self.worker_id}")
+        print(f"  Worker ID: {worker_id}")
         print(f"  Page Size: {page_size / 1024 / 1024:.1f} MB")
-        print(f"  Physical Device ID: = {device_id})")
+        print(f"  Physical Device ID: = {device_id}")
         print(f"  Virtual Pool: {virtual_size / 1024 / 1024 / 1024:.1f} GB")
-        
+    
+    def post_init(self):
         # 调用 C++ 初始化
         memory_api.init_allocator(
-            worker_id=self.worker_id,
-            page_size=page_size,
-            device_id=device_id,
-            virtual_size=virtual_size,
+            worker_id=self._init_config.worker_id,
+            page_size=self._init_config.page_size,
+            device_id=self._init_config.device_id,
+            virtual_size=self._init_config.virtual_size,
         )
         
         # 替换 PyTorch 分配器
@@ -54,6 +49,7 @@ class Allocator:
         
         # 保存类级别的初始化信息
         Allocator._init_info = self._init_config.copy()
+
     
     @classmethod
     def get_init_info(cls) -> Optional[Dict[str, Any]]:
@@ -76,8 +72,8 @@ class Allocator:
                 "CUDAPluggableAllocator not available."
             ) from None
 
-    def reserve_virtual_memory(self, size: int) -> int:
-        return memory_api.reserve_virtual_memory(size)
+    def reserve_kv_virtual_memory(self, size: int) -> int:
+        return memory_api.reserve_kv_virtual_memory(size)
 
     def map_physical_handle(self, v_addr_offset: int, handle: int, size: int):
         memory_api.map_physical_handle(v_addr_offset, handle, size)
@@ -86,10 +82,17 @@ class Allocator:
         memory_api.unmap_physical_handle(v_addr_offset, size)
 
     def get_ids_and_handles(self, count: int):
-        return memory_api.get_allocator_ids_and_handles(count)
+        return memory_api.get_ids_and_handles(count)
 
     def release_handles(self, count: int):
-        memory_api.release_allocator_memory(count)
+        memory_api.release_memory(count)
 
     def request_handle_and_map(self, count):
         return memory_api.request_memory_and_map(count)
+    
+    def set_block_size_bytes(self, size: int):
+        self.block_size_bytes = size
+
+    def get_block_size_bytes(self) -> int:
+        return self.block_size_bytes
+
