@@ -4,13 +4,13 @@ from typing import Any
 from .patch_base import BasePatch
 from ..logger import logger
 
-class LoadModelPatch(BasePatch):
-    """Patch GPUModelRunner to replace load_model."""
+class GPUModelRunnerPatch(BasePatch):
+    """Patch GPUModelRunner."""
 
     library = "vllm"
     target_module = "vllm.v1.worker.gpu_model_runner"
     target_class = "GPUModelRunner"
-    patch_name = "load_model"
+    patch_name = "gpu_model_runner"
 
     def apply(self, gpumr_mod: types.ModuleType) -> bool:
         GPUModelRunner = self._get_target_class(gpumr_mod)
