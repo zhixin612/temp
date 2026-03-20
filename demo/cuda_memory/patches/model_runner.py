@@ -42,8 +42,11 @@ class LoadModelPatch(BasePatch):
         def _patched_load_model(self, eep_scale_up: bool = False) -> None:
             import time
             import torch
+            from vllm.compilation.counter import compilation_counter
+            from vllm.utils import supports_dynamo
+            from vllm.v1.worker.gpu_ubatch_wrapper import UBatchWrapper
+
             from vllm.model_executor.model_loader import get_model_loader
-            # Note: Ensure these imports match your actual vLLM version's namespace
             from vllm.distributed.parallel_state import get_ep_group
             from vllm.config import (CompilationLevel, CUDAGraphMode)
             from vllm.compilation.cuda_graph import CUDAGraphWrapper
@@ -54,8 +57,6 @@ class LoadModelPatch(BasePatch):
                                                    supports_multimodal_pruning)
             from vllm.distributed.parallel_state import (
                 prepare_communication_buffer_for_model)
-            # Import other required functions (e.g., supports_multimodal_pruning, is_mixture_of_experts)
-            # from their respective vllm modules based on your codebase version.
 
             logger.info("Starting to load model %s...", self.model_config.model)
             
@@ -120,9 +121,9 @@ class LoadModelPatch(BasePatch):
             if hasattr(self, "drafter"):
                 self.model_memory_usage += get_model_memory_bytes(self.drafter)
 
-            GiB_bytes = 1024 ** 3
+            GiB_bytes_val = 1024 ** 3
             logger.info("Model loading took %.4f GiB and %.6f seconds",
-                        self.model_memory_usage / GiB_bytes,
+                        self.model_memory_usage / GiB_bytes_val,
                         time_after_load - time_before_load)
             
             prepare_communication_buffer_for_model(self.model)
