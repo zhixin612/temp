@@ -33,7 +33,12 @@ class Allocator:
         print(f"  Physical Device ID: = {device_id}")
         print(f"  Virtual Pool: {virtual_size / 1024 / 1024 / 1024:.1f} GB")
     
-    def post_init(self):
+    def post_init(
+            self, 
+            tp_rank: int,
+            tp_size: int,
+            is_worker: bool = False,
+    ):
         # 调用 C++ 初始化
         memory_api.init_allocator(
             worker_id=self._init_config.worker_id,
