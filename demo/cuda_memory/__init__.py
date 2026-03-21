@@ -103,7 +103,8 @@ def reserve(self,
             f"警告：需要 {required_blocks} 个块，但每层仅有 {num_blocks_per_layer} 个可用块。"
         )
 
-    size = gpu_mem_bytes_per_layer_k_or_v * num_kv
+    size = gpu_mem_bytes_per_layer_k_or_v * num_kv // dtype.itemsize
+    Config.set("layer_bytes", size * dtype.itemsize)
     raw_kv_tensors = allocator.reserve_kv_virtual_memory(size, dtype.itemsize, num_layers, blocks_dim_idx)
     
     actual_kvcache_shape: List[int] = list(kv_cache_shape)
@@ -117,23 +118,34 @@ def reserve(self,
     ]
     return kv_tensors
 
-def map_handle(v_addr_offset: int, handle: int, size: int):
+def map_handle(v_addr_offsets: int, handles: int):
     """映射物理句柄到虚拟地址"""
-    allocator.map_physical_handle(v_addr_offset, handle, size)
+    allocator.map_physical_handle(v_addr_offsets, handles)
 
-def unmap_handle(v_addr_offset: int, size: int):
+def unmap_handle(v_addr_offset: int):
     """取消映射"""
-    allocator.unmap_physical_handle(v_addr_offset, size)
+    allocator.unmap_physical_handle(v_addr_offset)
 
-def get_handles(count: int):
+def get_ids_and_handles(count: int):
     """获取分配器 ID 和句柄"""
     return allocator.get_ids_and_handles(count)
 
-def release_memory(count: int):
-    """释放分配器内存"""
+def get_tp_size() -> int:
+    return allocator.get_tp_size()
+    
+def is_worker(self) -> bool:
+    return allocator.is_worker()
+
+def release_handles_by_ids(self, ids: list[int]):
+    """通过id释放一定数量的句柄返回给manager"""
+    return allocator.release_handles_by_ids(ids)
+
+def release_handles(count: int):
+    """释放分配器句柄并返还给manager"""
     allocator.release_handles(count)
 
-def request_handles_and_map(count: int) :
+def request_handle_and_map(count: int) :
+    """请求句柄并提交map任务,用于global tensor"""
     return allocator.request_handle_and_map(count)
 
 def set_block_size_bytes(size: int):
@@ -142,5 +154,5 @@ def set_block_size_bytes(size: int):
 def get_block_size_bytes() -> int:
     return allocator.get_block_size_bytes()
 
-def allocate_virtual_tensor(size):
-    return allocator.allocate_virtual_tensor(size)
+def post_init(tp_rank: int, tp_size: int, is_worker:bool = False):
+    allocator.post_init(tp_rank, tp_size, is_worker)

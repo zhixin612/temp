@@ -52,7 +52,8 @@ public:
 
     std::vector<std::pair<int, uint64_t>> get_handles_and_ids(int count);
     size_t request_memory_and_map(int count);
-    void release_memory(int count);
+    void release_handles_by_ids(std::vector<int> ids);
+    void release_handles(int count);
 
     inline int get_device() { return device; }
     inline size_t get_page_size() { return page_size; }
@@ -82,12 +83,15 @@ private:
 void init_allocator(const std::string& socket_path, size_t page_size, int device_id, size_t virtual_size = 5ULL * 1024 * 1024 * 1024 * 1024);
 void release_allocator();
 
-std::vector<std::pair<int, uint64_t>> get_allocator_ids_and_handles(int count);
+// for global memory
 size_t request_allocator_memory_and_map(int count);
-void release_allocator_memory(int count);
+void release_allocator_handles_by_ids(std::vector<int> ids);
+void release_allocator_handles(int count);
 
+// for kv cache
+std::vector<std::pair<int, uint64_t>> get_allocator_ids_and_handles(int count);
 std::vector<at::Tensor> reserve_kv_virtual_memory(size_t size, size_t itemsize, int num_layers, int blocks_dim_idx);
-void map_physical_handles(const std::vector<uint64_t>& offsets, const std::vector<uint64_t>& handle_vals, size_t size);
-void unmap_physical_handle(uint64_t v_addr_offset, size_t size);
+void map_physical_handles(const std::vector<uint64_t>& offsets, const std::vector<uint64_t>& handle_vals);
+void unmap_physical_handle(uint64_t v_addr_offset);
 
 #endif // CUDA_ALLOCATOR_H

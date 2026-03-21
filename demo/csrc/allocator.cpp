@@ -17,7 +17,7 @@ CUDAAllocator::CUDAAllocator(
         size_t page_sz, 
         int physical_device_id, 
         size_t virtual_size)
-    : worker(page_sz, worker_id, physical_device_id), page_size(page_sz) { 
+    : page_size(page_sz), worker(page_sz, worker_id, physical_device_id) { 
 
     int logical_device = 0;
     cudaGetDevice(&logical_device);
@@ -177,8 +177,12 @@ size_t CUDAAllocator::request_memory_and_map(int count) {
     return fetched;
 }
 
+void CUDAAllocator::release_handles_by_ids(std::vector<int> ids) {
+    worker.releasePagesById(ids);
+}
+
 // 释放一定数量的句柄并归还给 Manager (缩容)
-void CUDAAllocator::release_memory(int count) {
+void CUDAAllocator::release_handles(int count) {
     if (count <= 0) return;
     
     // 第一步：从 GlobalTensor (流水线) 中强行剥离指定数量的句柄
@@ -245,22 +249,30 @@ void release_allocator() {
     }
 }
 
-std::vector<std::pair<int, uint64_t>> get_allocator_ids_and_handles(int count) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_allocator) throw std::runtime_error("Allocator not initialized!");
-    return g_allocator->get_handles_and_ids(count);
-}
-
+// for global tensor
 size_t request_allocator_memory_and_map(int count) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_allocator) throw std::runtime_error("Allocator not initialized!");
     return g_allocator->request_memory_and_map(count);
 }
 
-void release_allocator_memory(int count) {
+void release_allocator_handles_by_ids(std::vector<int> ids) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_allocator) throw std::runtime_error("Allocator not initialized!");
-    g_allocator->release_memory(count);
+    g_allocator->release_handles_by_ids(ids);
+}
+
+void release_allocator_handles(int count) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_allocator) throw std::runtime_error("Allocator not initialized!");
+    g_allocator->release_handles(count);
+}
+
+// for kv cache
+std::vector<std::pair<int, uint64_t>> get_allocator_ids_and_handles(int count) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_allocator) throw std::runtime_error("Allocator not initialized!");
+    return g_allocator->get_handles_and_ids(count);
 }
 
 std::vector<at::Tensor> reserve_kv_virtual_memory(size_t size, size_t itemsize, int num_layers, int blocks_dim_idx) {
@@ -312,12 +324,13 @@ std::vector<at::Tensor> reserve_kv_virtual_memory(size_t size, size_t itemsize, 
     return layer_tensors;
 }
 
-void map_physical_handles(const std::vector<uint64_t>& offsets, const std::vector<uint64_t>& handle_vals, size_t size) {
+void map_physical_handles(const std::vector<uint64_t>& offsets, const std::vector<uint64_t>& handle_vals) {
     if (offsets.size() != handle_vals.size()) {
         throw std::invalid_argument("The number of offsets must match the number of handles.");
     }
 
     int device = 0;
+    size_t page_size = g_allocator->get_page_size();
     cudaGetDevice(&device);
     
     CUmemAccessDesc accessDesc = {};
@@ -331,17 +344,17 @@ void map_physical_handles(const std::vector<uint64_t>& offsets, const std::vecto
         CUmemGenericAllocationHandle handle = static_cast<CUmemGenericAllocationHandle>(handle_vals[i]);
 
         // 1. 解除现有映射
-        DRIVER_CHECK(cuMemUnmap(ptr, size));
+        DRIVER_CHECK(cuMemUnmap(ptr, page_size));
 
         // 2. 映射新的物理句柄
-        DRIVER_CHECK(cuMemMap(ptr, size, 0, handle, 0));
+        DRIVER_CHECK(cuMemMap(ptr, page_size, 0, handle, 0));
 
         // 3. 重新设置访问权限
-        DRIVER_CHECK(cuMemSetAccess(ptr, size, &accessDesc, 1));
+        DRIVER_CHECK(cuMemSetAccess(ptr, page_size, &accessDesc, 1));
     }
 }
 
-void unmap_physical_handle(uint64_t v_addr_offset, size_t size) {
+void unmap_physical_handle(uint64_t v_addr_offset) {
     CUdeviceptr ptr = static_cast<CUdeviceptr>(v_addr_offset);
-    DRIVER_CHECK(cuMemUnmap(ptr, size));
+    DRIVER_CHECK(cuMemUnmap(ptr, g_allocator->get_page_size()));
 }

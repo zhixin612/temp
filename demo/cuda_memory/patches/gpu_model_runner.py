@@ -1,5 +1,7 @@
 import types
-from typing import Any
+from typing import Any, List
+
+import cuda_memory
 
 from .patch_base import BasePatch
 from ..logger import logger
@@ -17,7 +19,11 @@ class GPUModelRunnerPatch(BasePatch):
         if GPUModelRunner is None:
             return False
 
-        unpatch = [self.patch_load_model, ]
+        unpatch = [
+            self.patch_load_model,
+            self.patch_allocate_kv_cache_tensors,
+            self.patch_reshape_kv_cache_tensors,
+        ]
 
         success = True
 
@@ -170,4 +176,86 @@ class GPUModelRunnerPatch(BasePatch):
 
         self._mark_as_patched(_patched_load_model, "load_model")
         GPUModelRunner.load_model = _patched_load_model
+        return True
+
+    def patch_allocate_kv_cache_tensors(self, GPUModelRunner) -> bool:
+        """Patch _allocate_kv_cache_tensors."""
+        if self._is_already_patched(GPUModelRunner._allocate_kv_cache_tensors, "_allocate_kv_cache_tensors"):
+            return True
+
+        def _patched_allocate_kv_cache_tensors(self_runner, kv_cache_config: Any) -> dict:
+            import torch
+            from vllm.v1.kv_cache_interface import FullAttentionSpec
+            
+            if len(kv_cache_config.kv_cache_groups) > 1:
+                raise NotImplementedError(
+                    "Hybrid models with more than one KV cache type are not supported yet."
+                )
+
+            kv_cache_group = kv_cache_config.kv_cache_groups[0]
+            kv_cache_spec = kv_cache_group.kv_cache_spec
+            
+            if not isinstance(kv_cache_spec, FullAttentionSpec):
+                raise ValueError("only supports FullAttentionSpec layers")
+
+            for layer_name in kv_cache_group.layer_names:
+                if layer_name in self_runner.runner_only_attn_layers:
+                    raise NotImplementedError(
+                        f"Runner-only attention layer {layer_name} is not supported."
+                    )
+
+            layer_to_tensor_cfg = {}
+            for tensor_cfg in kv_cache_config.kv_cache_tensors:
+                for ln in tensor_cfg.shared_by:
+                    layer_to_tensor_cfg[ln] = tensor_cfg
+
+            first_layer_name = kv_cache_group.layer_names[0]
+            rep_tensor_cfg = layer_to_tensor_cfg[first_layer_name]
+            num_blocks = rep_tensor_cfg.size // kv_cache_spec.page_size_bytes
+
+            attn_backend_cls = self_runner.attn_groups[0][0].backend
+            kv_cache_shape = attn_backend_cls.get_kv_cache_shape(
+                num_blocks,
+                kv_cache_spec.block_size,
+                kv_cache_spec.num_kv_heads,
+                kv_cache_spec.head_size,
+            )
+
+            num_layers = len(kv_cache_group.layer_names)
+            dtype = kv_cache_spec.dtype
+
+            allocated_tensors = cuda_memory.reserve(
+                kv_cache_shape,
+                kv_cache_spec.block_size,
+                dtype,
+                getattr(self_runner, "device", torch.device("cuda")).type,
+                num_layers,
+            )
+
+            return allocated_tensors
+
+        self._mark_as_patched(_patched_allocate_kv_cache_tensors, "_allocate_kv_cache_tensors")
+        GPUModelRunner._allocate_kv_cache_tensors = _patched_allocate_kv_cache_tensors
+        return True
+
+    def patch_reshape_kv_cache_tensors(self, GPUModelRunner) -> bool:
+        """Patch _reshape_kv_cache_tensors."""
+        if self._is_already_patched(GPUModelRunner._reshape_kv_cache_tensors, "_reshape_kv_cache_tensors"):
+            return True
+
+        def _patched_reshape_kv_cache_tensors(
+            self_runner,
+            kv_cache_config: Any,
+            kv_cache_raw_tensors: List[Any],
+        ) -> dict:
+            import torch
+
+            kv_caches = {}
+            kv_cache_group = kv_cache_config.kv_cache_groups[0]
+            for idx, layer_name in enumerate(kv_cache_group.layer_names):
+                kv_caches[layer_name] = kv_cache_raw_tensors[idx]
+            return kv_caches
+
+        self._mark_as_patched(_patched_reshape_kv_cache_tensors, "_reshape_kv_cache_tensors")
+        GPUModelRunner._reshape_kv_cache_tensors = _patched_reshape_kv_cache_tensors
         return True

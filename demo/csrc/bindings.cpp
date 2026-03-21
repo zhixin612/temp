@@ -20,7 +20,11 @@ PYBIND11_MODULE(memory_api, m) {
           py::arg("count"), 
           "Request a certain amount of VRAM pages from Manager and submit MAP tasks");
           
-    m.def("release_memory", &release_allocator_memory, 
+    m.def("release_handles", &release_allocator_handles_by_ids, 
+          py::arg("ids"), 
+          "Reclaim a specified number of handles from the allocator and release them back to Manager");
+          
+    m.def("release_handles", &release_allocator_handles, 
           py::arg("count"), 
           "Reclaim a specified number of handles from the allocator and release them back to Manager");
           
@@ -34,10 +38,9 @@ PYBIND11_MODULE(memory_api, m) {
     m.def("map_physical_handles", &map_physical_handles, 
           py::arg("offsets"), 
           py::arg("handle_vals"), 
-          py::arg("size"), 
           "Map multiple physical handles to their corresponding virtual memory offsets.");
 
     m.def("unmap_physical_handle", &unmap_physical_handle, 
-          py::arg("v_addr_offset"), py::arg("size"), 
+          py::arg("v_addr_offset"),
           "Unmap a physical handle from a specific virtual address range");
 }
