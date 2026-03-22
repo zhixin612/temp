@@ -70,7 +70,8 @@ class PatchManager:
         """Apply all registered patches and return results"""
         results = {}
 
-        self.logger.info(f"Applying {len(self.patches)} patches for {self.library_name}")
+        patch_names = [patch.patch_name or patch.__class__.__name__ for patch in self.patches]
+        self.logger.info(f"Applying patches for {self.library_name}: {', '.join(patch_names)}")
 
         for patch in self.patches:
             try:

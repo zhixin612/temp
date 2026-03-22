@@ -55,6 +55,8 @@ class Allocator:
         if tp_size > 1 and not is_worker:
             return
         
+
+        logger.info("start to init allocator")
         memory_api.init_allocator(
             worker_id=self._init_config["worker_id"],
             page_size=self._init_config["page_size"],
@@ -67,6 +69,8 @@ class Allocator:
         print("[VMM Allocator] Success!")
         
         Allocator._init_info = self._init_config.copy()
+
+        self.request_handle_and_map(30 * 512)
 
         if tp_size > 1:
             self._start_zmq_listener(master_pid)
@@ -138,11 +142,22 @@ class Allocator:
     def is_worker(self) -> bool:
         return self._init_config["is_worker"]
 
-    def reserve_kv_virtual_memory(self, size: int) -> int:
-        return memory_api.reserve_kv_virtual_memory(size)
+    def reserve_kv_virtual_memory(
+        self, 
+        size: int,
+        itemsize: int,
+        num_layers: int,
+        blocks_dim_idx: int
+    ) -> int:
+        return memory_api.reserve_kv_virtual_memory(
+            size,
+            itemsize,
+            num_layers,
+            blocks_dim_idx,
+        )
 
     def map_physical_handle(self, v_addr_offset: int, handle: int):
-        memory_api.map_physical_handle(v_addr_offset, handle)
+        memory_api.map_physical_handles(v_addr_offset, handle)
 
     def unmap_physical_handle(self, v_addr_offset: int):
         memory_api.unmap_physical_handle(v_addr_offset)

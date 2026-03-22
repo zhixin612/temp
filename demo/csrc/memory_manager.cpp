@@ -41,13 +41,17 @@ MemoryManager::MemoryManager(int num, size_t size, int device_id)
 MemoryManager::~MemoryManager() {
     running.store(false);
     
+    LOGI("Try to close zmq socket.");
     // 强行关闭 ZMQ Context 会打破所有阻塞的 recv
     zmq_ctx.close();
 
+    LOGI("Wait register_threads to close.");
     if (register_thread.joinable()) register_thread.join();
     
+    LOGI("Del all ClientContext.");
     clients.clear(); // 触发所有 ClientContext 析构，清理 SHM 和后台线程
 
+    LOGI("Close all fds.");
     for (auto& page : all_pages) {
         if (page.shared_fd != -1) close(page.shared_fd);
         DRIVER_CHECK(cuMemRelease(page.handle));
@@ -334,9 +338,20 @@ void MemoryManager::start_register_server() {
     }
 }
 
+#include <atomic>
+std::atomic<bool> keep_running{true};
+
+void signal_handler(int) {
+    keep_running.store(false);
+}
+
 int main(int argc, char* argv[]) {
     // 忽略 SIGPIPE 信号，防止对端断开连接时导致服务端直接 Crash
     signal(SIGPIPE, SIG_IGN);
+    
+    // 2. 注册信号捕获
+    signal(SIGINT, signal_handler);
+    signal(SIGTERM, signal_handler);
 
     // 1. 解析命令行参数获取 device_id，默认值为 0
     int device_id = 0;
@@ -371,7 +386,7 @@ int main(int argc, char* argv[]) {
     }
 
     // 4. 计算目标分配页数 (占据总显存的 95%)
-    size_t target_bytes = static_cast<size_t>(total_bytes * 0.95);
+    size_t target_bytes = static_cast<size_t>(total_bytes * 0.3);
     int total_pages = static_cast<int>(target_bytes / page_size);
 
     if (total_pages <= 0) {
@@ -379,7 +394,7 @@ int main(int argc, char* argv[]) {
         return -1;
     }
     if (target_bytes > free_bytes) {
-        std::string err_msg = "Cannot allocate 95% of total memory. Target: " 
+        std::string err_msg = "Cannot allocate 30% of total memory. Target: " 
                             + std::to_string(target_bytes / (1024*1024)) + " MB, "
                             "but only " + std::to_string(free_bytes / (1024*1024)) + " MB is free.";
         std::cerr << "[Error] " << err_msg << "\n";
@@ -391,7 +406,7 @@ int main(int argc, char* argv[]) {
     std::cout << "[MemoryManager] Target Device    : " << device_id << "\n";
     std::cout << "[MemoryManager] Total GPU Memory : " << total_bytes / (1024 * 1024) << " MB\n";
     std::cout << "[MemoryManager] Free GPU Memory  : " << free_bytes / (1024 * 1024) << " MB\n";
-    std::cout << "[MemoryManager] Target (95%)     : " << target_bytes / (1024 * 1024) << " MB\n";
+    std::cout << "[MemoryManager] Target (30%)     : " << target_bytes / (1024 * 1024) << " MB\n";
     std::cout << "[MemoryManager] Total Pages      : " << total_pages << "\n";
     std::cout << "==========================================\n";
 
@@ -399,10 +414,12 @@ int main(int argc, char* argv[]) {
     try {
         MemoryManager manager(total_pages, page_size, device_id); 
         
-        // 阻塞主线程，保持服务运行
-        while (true) { 
-            std::this_thread::sleep_for(std::chrono::seconds(1)); 
+        // 3. 将 while (true) 修改为检查全局标志
+        while (keep_running.load()) { 
+            std::this_thread::sleep_for(std::chrono::milliseconds(500)); 
         }
+        
+        std::cout << "\n[Info] Shutting down memory manager...\n";
     } catch (const std::exception& e) {
         std::cerr << "[Fatal Error] Manager crashed: " << e.what() << "\n";
         return -1;

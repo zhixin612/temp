@@ -8,7 +8,7 @@ class GPUWorkerPatch(BasePatch):
 
     library = "vllm"
     target_module = "vllm.v1.worker.gpu_worker"
-    target_class = "GPUWorker"
+    target_class = "Worker"
     patch_name = "gpu_worker"
 
     def apply(self, gpuw_mod: types.ModuleType) -> bool:
@@ -61,7 +61,7 @@ class GPUWorkerPatch(BasePatch):
             from vllm.model_executor.utils import set_random_seed
             from vllm.v1.worker.gpu_worker import init_worker_distributed_environment
             from vllm.v1.worker.gpu_model_runner import GPUModelRunner
-            from vllm.usage.usage_lib import report_usage_stats
+            from vllm.v1.utils import report_usage_stats
 
             if self.device_config.device.type == "cuda":
                 os.environ.pop("NCCL_ASYNC_ERROR_HANDLING", None)

@@ -1,43 +1,41 @@
 import os
-import types
 import inspect
 import importlib
-
-from wrapt.importer import when_imported
+from wrapt.importer import register_post_import_hook
 
 from cuda_memory.patches.patch_base import PatchManager, log_patch_results
-import cuda_memory.patches
 
-# 在此定义固定的 patch 模块列表，严格按照应用顺序排列
 PATCH_MODULES = [
     "device_memory_profiler",
     "kv_cache_coordinator",
     "core",
     "gpu_model_runner",
-    "gpu_worker"
+    "gpu_worker",
+    "kv_cache_utils"
 ]
 
 def _env_enabled() -> bool:
     return os.getenv("CUDA_MEMORY_AUTOPATCH", "false").lower() in ("true", "1")
 
-@when_imported("vllm")
-def _patch_vllm(_vllm: types.ModuleType) -> None:
+def init_patches():
     if not _env_enabled():
         return
 
-    patch_manager = PatchManager("vllm")
-    patches_to_register = []
-
     for module_name in PATCH_MODULES:
-        module = importlib.import_module(f"cuda_memory.patches.{module_name}")
+        patch_module = importlib.import_module(f"cuda_memory.patches.{module_name}")
         
-        for name, obj in inspect.getmembers(module, inspect.isclass):
-            if obj.__module__ == module.__name__:
-                patches_to_register.append(obj())
+        for name, obj in inspect.getmembers(patch_module, inspect.isclass):
+            if obj.__module__ == patch_module.__name__ and hasattr(obj, 'target_module'):
+                patch_instance = obj()
+                
+                def make_hook(instance):
+                    def _hook(target_mod):
+                        manager = PatchManager(instance.library)
+                        manager.register_patches([instance])
+                        results = manager.apply_all_patches()
+                        log_patch_results(instance.target_module, results)
+                    return _hook
+                
+                register_post_import_hook(make_hook(patch_instance), patch_instance.target_module)
 
-    if patches_to_register:
-        patch_manager.register_patches(patches_to_register)
-
-    results = patch_manager.apply_all_patches()
-
-    log_patch_results("vllm", results)
+init_patches()

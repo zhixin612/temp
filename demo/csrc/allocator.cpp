@@ -124,10 +124,13 @@ std::vector<std::pair<int, uint64_t>> CUDAAllocator::get_handles_and_ids(int cou
     size_t reclaimed = global_tensor->reclaim_to_worker(count);
     
     if (reclaimed == 0) return {}; // 如果实在没资源可回收，直接返回空
+    if (reclaimed > count) {
+        LOGW("Reclaimed count (%d) exceeds requested count (%d); potential memory leak detected.", reclaimed, count);
+    }
 
     // 第二步：从 worker 的可用队列中提取出刚刚打回来的句柄 ID
-    std::vector<int> ids(reclaimed);
-    size_t fetched = worker.tryGetHandles(reclaimed, ids.data());
+    std::vector<int> ids(std::min((int)reclaimed, count));
+    size_t fetched = worker.tryGetHandles(std::min(count, (int)reclaimed), ids.data());
     ids.resize(fetched);
     
     // 第三步：打包成 (ID, 句柄值) 供外部 (如 Python/IPC) 使用

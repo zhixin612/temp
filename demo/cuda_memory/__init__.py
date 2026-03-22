@@ -51,7 +51,20 @@ def is_initialized() -> bool:
 # ============ 公共 API 导出 ============
 
 __all__ = [
-    'is_initialized'
+    'is_initialized',
+    'VMMBlockPool',
+    'reserve',
+    'map_handle',
+    'unmap_handle',
+    'get_ids_and_handles',
+    'get_tp_size',
+    'is_worker',
+    'release_handles_by_ids',
+    'release_handles',
+    'request_handle_and_map',
+    'set_block_size_bytes',
+    'get_block_size_bytes',
+    'post_init'
 ]
 
 # 导出实例（自动初始化）
@@ -59,8 +72,7 @@ allocator: Allocator = get_allocator()
 
 # ============ 便捷函数（直接操作单例） ============
 
-def reserve(self,
-            kv_cache_shape: Tuple[int, ...], # (2, num_blocks, block_size, num_kv_heads, head_size)
+def reserve(kv_cache_shape: Tuple[int, ...], # (2, num_blocks, block_size, num_kv_heads, head_size)
             block_size: int,
             dtype: torch.dtype,
             device: str,
@@ -156,3 +168,5 @@ def get_block_size_bytes() -> int:
 
 def post_init(tp_rank: int, tp_size: int, is_worker:bool = False):
     allocator.post_init(tp_rank, tp_size, is_worker)
+
+from .block_pool import VMMBlockPool

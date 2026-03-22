@@ -240,50 +240,58 @@ size_t GlobalTensor::reclaim_to_worker(size_t target_count) {
         auto tensor = current_tensor;
         size_t current_head = tensor->head.load(std::memory_order_relaxed);
         
-        // [核心修正] 寻找下一个完全“纯净”的物理页边界！
-        // 跳过当前可能已经被 PyTorch 弄脏的那个页
+        // 寻找下一个完全“纯净”的物理页边界
         size_t first_pristine_idx = (current_head + page_sz - 1) / page_sz;
         size_t pristine_vaddr = first_pristine_idx * page_sz;
-        
         size_t current_tail = tensor->tail.load(std::memory_order_acquire);
         
-        // 确保 tail 已经超过了我们的纯净线
-        if (current_tail > pristine_vaddr) {
+        std::vector<size_t> unmap_indices;
+        
+        // 先尝试扫尾当前 head 之前的页（包含可能已被 PyTorch 释放的脏页）
+        while (remaining > 0 && tensor->sealed_page_idx < first_pristine_idx) {
+            size_t i = tensor->sealed_page_idx;
+            int page_id = tensor->mapped_page_ids[i];
+            if (page_id != -1) {
+                if (page_ref_counts[page_id].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    reclaimed_handles.push_back(page_id);
+                    unmap_indices.push_back(i);
+                    remaining--;
+                }
+            }
+            tensor->sealed_page_idx++;
+        }
+        
+        // 如果扫完历史脏页后 remaining 仍大于 0，再向后推进 head 征用精准数量的纯净页
+        if (remaining > 0 && current_tail > pristine_vaddr) {
             size_t available_pages = (current_tail - pristine_vaddr) / page_sz;
             size_t pages_to_take = std::min(remaining, available_pages);
             
             if (pages_to_take > 0) {
-                // 直接将 head 推到纯净页提取完毕后的位置
                 size_t new_head = pristine_vaddr + pages_to_take * page_sz;
-                
                 tensor->head.store(new_head, std::memory_order_release);
                 
                 size_t target_sealed = new_head / page_sz;
-                std::vector<size_t> unmap_indices;
                 
-                // 触发原生的封存扫尾闭环
                 for (size_t i = tensor->sealed_page_idx; i < target_sealed; ++i) {
                     int page_id = tensor->mapped_page_ids[i];
                     if (page_id != -1) {
-                        // 注意：如果扫过了被弄脏的第 0 页，它的 ref_count 会从 2 降为 1，
-                        // 不会被此处回收（保留给 PyTorch 以后 free），这是绝对安全的！
-                        // 而对于纯净页，ref_count 会从 1 降为 0，完美回收！
                         if (page_ref_counts[page_id].fetch_sub(1, std::memory_order_acq_rel) == 1) {
                             reclaimed_handles.push_back(page_id);
                             unmap_indices.push_back(i);
+                            remaining--;
                         }
                     }
                 }
                 tensor->sealed_page_idx = target_sealed; 
-                
-                if (!unmap_indices.empty()) {
-                    GTTask unmap_task;
-                    unmap_task.type = GTTaskType::UNMAP;
-                    unmap_task.tensor = tensor;
-                    unmap_task.unmap_indices = std::move(unmap_indices);
-                    submit_task(unmap_task);
-                }
             }
+        }
+        
+        if (!unmap_indices.empty()) {
+            GTTask unmap_task;
+            unmap_task.type = GTTaskType::UNMAP;
+            unmap_task.tensor = tensor;
+            unmap_task.unmap_indices = std::move(unmap_indices);
+            submit_task(unmap_task);
         }
     }
     

@@ -41,6 +41,7 @@ class VMMBlockPool:
         self.block_size_bytes = get_block_size_bytes()
         self.blocks_per_page = self.page_size // self.block_size_bytes
         self.layer_bytes = Config.get("layer_bytes")
+        self.null_block = None
         
         self.min_maintain_blocks = Config.get("min_maintain_blocks", 100)
         self.max_maintain_blocks = Config.get("max_maintain_blocks", 200)
@@ -186,6 +187,9 @@ class VMMBlockPool:
                     self.free_pages.add(pid)
                     
             self.condition.notify()
+    
+    def get_usage(self) -> int:
+        return 1.0 - (self.get_num_free_blocks() / self.num_gpu_blocks)
 
     def get_cached_block(
         self, *args: Any, **kwargs: Any

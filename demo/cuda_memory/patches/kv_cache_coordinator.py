@@ -8,7 +8,7 @@ class KVCacheCoordinatorPatch(BasePatch):
     """Patch KVCacheCoordinator."""
 
     library = "vllm"
-    target_module = "vllm.v1.kv_cache.kv_cache_manager"
+    target_module = "vllm.v1.core.kv_cache_coordinator"
     target_class = "KVCacheCoordinator"
     patch_name = "kv_cache_coordinator"
 
@@ -49,7 +49,7 @@ class KVCacheCoordinatorPatch(BasePatch):
             dcp_world_size: int,
         ):
             from cuda_memory import VMMBlockPool
-            from vllm.v1.kv_cache.kv_cache_manager import get_manager_for_kv_cache_spec
+            from vllm.v1.core.single_type_kv_cache_manager import get_manager_for_kv_cache_spec
             
             self_coord.kv_cache_config = kv_cache_config
             self_coord.max_model_len = max_model_len

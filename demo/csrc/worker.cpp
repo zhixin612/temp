@@ -137,6 +137,7 @@ void Worker::connectToServer(int physical_device) {
     while (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
         CPU_PAUSE(); 
     }
+    LOGI("Connecting to UDS: %s successfully. Start to receive fds.", uds_path.c_str());
 
     if (!IpcUtils::receive_data(sock, &this->total_pages, sizeof(this->total_pages))) {
         throw std::runtime_error("Failed to receive total_pages");
@@ -144,33 +145,55 @@ void Worker::connectToServer(int physical_device) {
     
     std::vector<int> fds = IpcUtils::receive_fds(sock, this->total_pages);
     close(sock);
+    LOGI("Received all %zu fds, start to import all handles.", fds.size());
 
     auto st = std::chrono::high_resolution_clock::now();
 
     // 4. 导入 CUDA 句柄
     cached_handles.clear();
     cached_handles.reserve(this->total_pages); 
+
+    int bar_width = 50; // 进度条的宽度
+    int update_interval = std::max(1, this->total_pages / 100); // 避免频繁 IO，每 1% 更新一次
+
     for (int i = 0; i < this->total_pages; ++i) {
         CUmemGenericAllocationHandle handle;
         DRIVER_CHECK(cuMemImportFromShareableHandle(&handle, (void*)(uintptr_t)fds[i], 
-                      CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR));
+                    CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR));
         cached_handles.push_back(handle);
         close(fds[i]); 
+
+        // 打印进度条和速率
+        if ((i + 1) % update_interval == 0 || i == this->total_pages - 1) {
+            float progress = static_cast<float>(i + 1) / this->total_pages;
+            int pos = static_cast<int>(bar_width * progress);
+            
+            auto now = std::chrono::high_resolution_clock::now();
+            double elapsed_sec = std::chrono::duration<double>(now - st).count();
+            double rate = (i + 1) / elapsed_sec; // 计算速率 (handles/s)
+
+            std::cout << "\r[";
+            for (int j = 0; j < bar_width; ++j) {
+                if (j < pos) std::cout << "=";
+                else if (j == pos) std::cout << ">";
+                else std::cout << " ";
+            }
+            std::cout << "] " << static_cast<int>(progress * 100.0) << "% | "
+                    << std::fixed << std::setprecision(2) << rate << " it/s";
+            std::cout.flush();
+        }
     }
+    std::cout << std::endl; // 进度条结束后换行
 
     auto ed = std::chrono::high_resolution_clock::now();
     auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(ed - st).count();
 
     // 6. 启动异步线程
-    
+    LOGI("Start async pull_thread to get handles.");
     pull_thread = std::thread(&Worker::pullAllocatedIdsLoop, this);
-    
-    LOGI("Worker connected. Total pages: %d. Import all handles cost %ld", total_pages, elapsed);
-}
 
-// ---------------------------------------------------------
-// 新增与补全的功能实现
-// ---------------------------------------------------------
+    LOGI("Worker connected. Total pages: %d. Import all handles cost %ld us", total_pages, elapsed);
+}
 
 void Worker::requestPages(int num_pages) {
     if (num_pages <= 0) return;

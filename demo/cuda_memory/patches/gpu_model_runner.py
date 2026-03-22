@@ -1,8 +1,6 @@
 import types
 from typing import Any, List
 
-import cuda_memory
-
 from .patch_base import BasePatch
 from ..logger import logger
 
@@ -185,6 +183,7 @@ class GPUModelRunnerPatch(BasePatch):
 
         def _patched_allocate_kv_cache_tensors(self_runner, kv_cache_config: Any) -> dict:
             import torch
+            import cuda_memory
             from vllm.v1.kv_cache_interface import FullAttentionSpec
             
             if len(kv_cache_config.kv_cache_groups) > 1:
