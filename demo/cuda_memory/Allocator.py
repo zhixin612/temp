@@ -45,6 +45,7 @@ class Allocator:
         self._init_config["tp_size"] = tp_size
         self._init_config["tp_rank"] = tp_rank
         self._init_config["is_worker"] = is_worker
+        self._init_config["device_id"] += tp_rank
         
         master_pid = os.getppid() if is_worker else os.getpid()
         if tp_size > 1 and is_worker:

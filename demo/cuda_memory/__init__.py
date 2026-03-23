@@ -7,7 +7,7 @@ import torch
 
 # 导入子模块
 from .Allocator import Allocator
-from .utils import generate_worker_id, get_true_physical_device
+from .utils import generate_worker_id, get_base_device
 from .config import Config  # 直接使用 config.py 的配置
 
 # 全局状态
@@ -20,7 +20,7 @@ def _get_config(**override_kwargs) -> Dict[str, Any]:
     cfg = {
         'worker_id': generate_worker_id(),
         'page_size': Config.get('page_size', 2 * 1024 * 1024),  # 2MB
-        'device_id': get_true_physical_device(),
+        'device_id': get_base_device(),
         'virtual_size': Config.get('virtual_size', 256 * 1024 * 1024 * 1024),  # 256GB
     }
     cfg.update(override_kwargs)  # 显式参数覆盖

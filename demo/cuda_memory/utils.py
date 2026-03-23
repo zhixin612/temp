@@ -4,11 +4,10 @@ import socket
 from typing import Optional
 import uuid
 
-def get_true_physical_device():
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+def get_base_device():
     cvd_str = os.environ.get("CUDA_VISIBLE_DEVICES", "0")
     physical_cards = cvd_str.split(",")
-    device_id = int(physical_cards[local_rank])
+    device_id = int(physical_cards[0])
     
     return device_id
 

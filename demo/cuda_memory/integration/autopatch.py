@@ -9,6 +9,7 @@ PATCH_MODULES = [
     "device_memory_profiler",
     "kv_cache_coordinator",
     "core",
+    "worker_base",
     "gpu_model_runner",
     "gpu_worker",
     "kv_cache_utils"
