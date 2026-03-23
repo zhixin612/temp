@@ -135,7 +135,7 @@ def reserve(kv_cache_shape: Tuple[int, ...], # (2, num_blocks, block_size, num_k
     ]
     return kv_tensors
 
-def map_handle(v_addr_offsets: int, handles: int):
+def map_handle(v_addr_offsets: List[int], handles: List[int]):
     """映射物理句柄到虚拟地址"""
     allocator.map_physical_handle(v_addr_offsets, handles)
 
@@ -150,10 +150,10 @@ def get_ids_and_handles(count: int):
 def get_tp_size() -> int:
     return allocator.get_tp_size()
     
-def is_worker(self) -> bool:
+def is_worker() -> bool:
     return allocator.is_worker()
 
-def release_handles_by_ids(self, ids: list[int]):
+def release_handles_by_ids(ids: list[int]):
     """通过id释放一定数量的句柄返回给manager"""
     return allocator.release_handles_by_ids(ids)
 

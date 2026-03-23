@@ -4,7 +4,7 @@ import zmq
 import json
 
 import torch
-from typing import Optional, Dict, Any
+from typing import List, Optional, Dict, Any
 
 from .config import Config
 from . import memory_api
@@ -26,7 +26,7 @@ class Allocator:
         self._init_config = {
             "worker_id": worker_id,
             "page_size": page_size,
-            "device_id": device_id,
+            "logical_device_id": device_id,
             "virtual_size": virtual_size,
             "pid": os.getpid(),
         }
@@ -45,7 +45,7 @@ class Allocator:
         self._init_config["tp_size"] = tp_size
         self._init_config["tp_rank"] = tp_rank
         self._init_config["is_worker"] = is_worker
-        self._init_config["device_id"] += tp_rank
+        self._init_config["device_id"] = self._init_config["logical_device_id"] + tp_rank
         
         master_pid = os.getppid() if is_worker else os.getpid()
         if tp_size > 1 and is_worker:
@@ -62,6 +62,7 @@ class Allocator:
             worker_id=self._init_config["worker_id"],
             page_size=self._init_config["page_size"],
             device_id=self._init_config["device_id"],
+            logical_device_id=self._init_config["logical_device_id"],
             virtual_size=self._init_config["virtual_size"],
         )
         
@@ -157,8 +158,8 @@ class Allocator:
             blocks_dim_idx,
         )
 
-    def map_physical_handle(self, v_addr_offset: int, handle: int):
-        memory_api.map_physical_handles(v_addr_offset, handle)
+    def map_physical_handle(self, v_addr_offsets: List[int], handles: List[int]):
+        memory_api.map_physical_handles(v_addr_offsets, handles)
 
     def unmap_physical_handle(self, v_addr_offset: int):
         memory_api.unmap_physical_handle(v_addr_offset)

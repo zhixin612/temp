@@ -6,7 +6,10 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(memory_api, m) {
     m.def("init_allocator", &init_allocator, 
-          py::arg("worker_id"), py::arg("page_size"), py::arg("device_id"), 
+          py::arg("worker_id"), 
+          py::arg("page_size"), 
+          py::arg("device_id"), 
+          py::arg("logical_device_id"),
           py::arg("virtual_size") = 256ULL * 1024 * 1024 * 1024,
           "Initialize allocator");
           
@@ -20,9 +23,9 @@ PYBIND11_MODULE(memory_api, m) {
           py::arg("count"), 
           "Request a certain amount of VRAM pages from Manager and submit MAP tasks");
           
-    m.def("release_handles", &release_allocator_handles_by_ids, 
+    m.def("release_handles_by_ids", &release_allocator_handles_by_ids, 
           py::arg("ids"), 
-          "Reclaim a specified number of handles from the allocator and release them back to Manager");
+          "Reclaim handles by their ids.");
           
     m.def("release_handles", &release_allocator_handles, 
           py::arg("count"), 

@@ -16,16 +16,14 @@ CUDAAllocator::CUDAAllocator(
         const std::string& worker_id,
         size_t page_sz, 
         int physical_device_id, 
+        int logical_device_id,
         size_t virtual_size)
-    : page_size(page_sz), worker(page_sz, worker_id, physical_device_id) { 
+    : page_size(page_sz), 
+      device(logical_device_id), 
+      physical_device(physical_device_id),
+      worker(page_sz, worker_id, physical_device_id, logical_device_id) { 
 
-    int logical_device = 0;
-    cudaGetDevice(&logical_device);
-    this->device = logical_device;
-
-    CUdevice dev;
-    DRIVER_CHECK(cuDeviceGet(&dev, this->device));
-    DRIVER_CHECK(cuDevicePrimaryCtxRetain(&primary_ctx, dev));
+    DRIVER_CHECK(cuDevicePrimaryCtxRetain(&primary_ctx, device));
 
     worker.requestPages(1);
     std::vector<int> zero_id(1);
@@ -233,10 +231,16 @@ void my_free(void* ptr, ssize_t size, int device, cudaStream_t stream) {
 // === Pybind11 模块定义 ===
 // ==========================================
 
-void init_allocator(const std::string& worker_id, size_t page_size, int device_id, size_t virtual_size) {
+void init_allocator(
+    const std::string& worker_id, 
+    size_t page_size, 
+    int device_id, 
+    int logical_device_id, 
+    size_t virtual_size
+) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_allocator == nullptr) {
-        g_allocator = new CUDAAllocator(worker_id, page_size, device_id, virtual_size);
+        g_allocator = new CUDAAllocator(worker_id, page_size, device_id, logical_device_id, virtual_size);
         std::cout << "[Info] Allocator initialized for worker: " << worker_id << std::endl;
     } else {
         std::cout << "[Info] Allocator already initialized." << std::endl;

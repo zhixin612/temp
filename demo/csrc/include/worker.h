@@ -16,7 +16,12 @@
 
 class Worker {
 public:
-    Worker(size_t page_sz, const std::string& identity, int device);
+    Worker(
+        size_t page_sz, 
+        const std::string& identity, 
+        int physical_device,
+        int device
+    );
     ~Worker();
 
     // 仅负责向 Manager 异步发送请求，不阻塞等待
@@ -43,6 +48,7 @@ private:
     // 后台常驻线程，负责静默接收 Manager 分配的 ID 并压入 available_handle_ids
     void pullAllocatedIdsLoop();
 
+    int physical_device;
     int device;
     size_t pageSize;
     std::string identity;
