@@ -1,6 +1,7 @@
 import math
 import os
 from typing import List, Optional, Dict, Any, Tuple
+import warnings
 
 import torch
 
@@ -72,12 +73,13 @@ allocator: Allocator = get_allocator()
 
 # ============ 便捷函数（直接操作单例） ============
 
+# only for FlashAttn now
 def reserve(kv_cache_shape: Tuple[int, ...], # (2, num_blocks, block_size, num_kv_heads, head_size)
             block_size: int,
             dtype: torch.dtype,
             device: str,
             num_layers: int
-) -> int:
+) -> List[torch.Tensor]:
     num_kv = 2
 
     if len(kv_cache_shape) <= 3 or kv_cache_shape[0] != num_kv or kv_cache_shape[2] != block_size:
@@ -86,15 +88,10 @@ def reserve(kv_cache_shape: Tuple[int, ...], # (2, num_blocks, block_size, num_k
     # FlashAttn (num_kv, num_blocks, block_size, num_heads, head_size)
     if kv_cache_shape[0] == num_kv:
         blocks_dim_idx = 1
-    # FlashInfer (num_blocks, num_kv, block_size, num_heads, head_size)
-    elif kv_cache_shape[1] == num_kv:
-        blocks_dim_idx = 0
     else:
         raise ValueError(f"Unsupported kv cache shape: {kv_cache_shape}")
 
     required_blocks = kv_cache_shape[blocks_dim_idx]
-
-    assert torch.cuda.is_available(), "CUDA is not available."
 
     # 总显存
     gpu_mem_bytes = torch.cuda.get_device_properties(device).total_memory
@@ -107,10 +104,10 @@ def reserve(kv_cache_shape: Tuple[int, ...], # (2, num_blocks, block_size, num_k
     # 每个block的内存（block_size * num_kv_heads * head_size * byte_size）
     block_mem_bytes = math.prod(kv_cache_shape[2:]) * dtype.itemsize
     # 每层可用的block数量
+    assert gpu_mem_bytes_per_layer_k_or_v % (block_mem_bytes * 2) == 0, "2MB % (block_bytes * 2) != 0"
     num_blocks_per_layer = gpu_mem_bytes_per_layer_k_or_v // block_mem_bytes
     
     if required_blocks > num_blocks_per_layer:
-        import warnings
         warnings.warn(
             f"警告：需要 {required_blocks} 个块，但每层仅有 {num_blocks_per_layer} 个可用块。"
         )
@@ -124,8 +121,16 @@ def reserve(kv_cache_shape: Tuple[int, ...], # (2, num_blocks, block_size, num_k
     
     layer_num_eles = math.prod(actual_kvcache_shape)
     
+    num_heads = actual_kvcache_shape[3]
+    head_size = actual_kvcache_shape[4]
+    
+    # 构建物理连续块的形状: (num_blocks, 2, block_size, num_heads, head_size)
+    physical_shape = (required_blocks, 2, block_size, num_heads, head_size)
+    
     kv_tensors = [
-        raw_t.view(dtype=dtype)[:layer_num_eles].view(*actual_kvcache_shape)
+        raw_t.view(dtype=dtype)[:layer_num_eles]
+             .view(*physical_shape)
+             .permute(1, 0, 2, 3, 4)  # 转换回 (2, num_blocks, block_size, num_heads, head_size)
         for raw_t in raw_kv_tensors
     ]
     return kv_tensors

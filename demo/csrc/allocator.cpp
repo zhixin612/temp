@@ -310,7 +310,7 @@ std::vector<at::Tensor> reserve_kv_virtual_memory(size_t size, size_t itemsize, 
     access_desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     DRIVER_CHECK(cuMemSetAccess(v_addr, total_bytes, &access_desc, 1));
 
-    // 记录首地址和 blocks_dim_idx
+    // 记录首地址
     g_allocator->set_kv_cache_base_addr(v_addr);
 
     // 构建 Tensor 列表 (返回 1D byte tensors，可在 Python 侧进行 .view(dtype) 和 .view(shape))
@@ -358,6 +358,21 @@ void map_physical_handles(const std::vector<uint64_t>& offsets, const std::vecto
 }
 
 void unmap_physical_handle(uint64_t v_addr_offset) {
-    CUdeviceptr ptr = static_cast<CUdeviceptr>(v_addr_offset);
-    DRIVER_CHECK(cuMemUnmap(ptr, g_allocator->get_page_size()));
+    int device = 0;
+    cudaGetDevice(&device);
+    size_t page_size = g_allocator->get_page_size();
+    CUdeviceptr ptr = static_cast<CUdeviceptr>(g_allocator->get_kv_cache_base_addr() + v_addr_offset);
+
+    // 1. 解除现有映射
+    DRIVER_CHECK(cuMemUnmap(ptr, page_size));
+
+    // 2. 绑定空句柄
+    DRIVER_CHECK(cuMemMap(ptr, page_size, 0, g_allocator->get_zero_page_handle(), 0));
+
+    // 3. 重新设置访问权限以确保地址可被合法访问
+    CUmemAccessDesc accessDesc = {};
+    accessDesc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    accessDesc.location.id = device;
+    accessDesc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE; 
+    DRIVER_CHECK(cuMemSetAccess(ptr, page_size, &accessDesc, 1));
 }
