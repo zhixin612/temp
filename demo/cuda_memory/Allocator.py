@@ -102,9 +102,11 @@ class Allocator:
 
                 if cmd == "MAP":
                     handles_info = self.get_ids_and_handles(len(offsets))
+                    handle_vals = []
                     for offset, (h_id, h_val) in zip(offsets, handles_info):
-                        self.map_physical_handle(offset, h_val)
                         self.offset_to_handle_id[offset] = h_id
+                        handle_vals.append(h_val)
+                    self.map_physical_handle(offsets, handle_vals)
                         
                 elif cmd == "UNMAP":
                     ids_to_release = []
