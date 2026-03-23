@@ -9,7 +9,7 @@ from .config import Config
 from .logger import logger
 from . import (
     map_handle, unmap_handle, get_ids_and_handles, 
-    release_handles_by_ids, get_tp_size, get_block_size_bytes
+    release_handles_by_ids, get_tp_size
 )
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.distributed.kv_events import KVCacheEvent
@@ -32,15 +32,21 @@ class VMMPage:
 
 
 class VMMBlockPool:
-    def __init__(self, num_gpu_blocks: int, block_size: int, num_layers: int, 
+    def __init__(self, 
+                 num_gpu_blocks: int, 
+                 block_size: int, 
+                 num_layers: int,
+                 block_size_bytes: int,
+                 layer_bytes: int, 
                  enable_caching: bool, enable_kv_cache_events: bool = False) -> None:
         self.num_gpu_blocks = num_gpu_blocks
         self.num_layers = num_layers
         self.tp_size = get_tp_size()
         self.page_size = Config.get("page_size")
-        self.block_size_bytes = get_block_size_bytes()
+        self.block_size = block_size
+        self.block_size_bytes = block_size_bytes
+        self.layer_bytes = layer_bytes
         self.blocks_per_page = self.page_size // self.block_size_bytes
-        self.layer_bytes = Config.get("layer_bytes")
         self.null_block = None
         
         self.min_maintain_blocks = Config.get("min_maintain_blocks", 100)

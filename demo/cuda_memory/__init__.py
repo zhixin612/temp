@@ -63,8 +63,6 @@ __all__ = [
     'release_handles_by_ids',
     'release_handles',
     'request_handle_and_map',
-    'set_block_size_bytes',
-    'get_block_size_bytes',
     'post_init'
 ]
 
@@ -113,7 +111,6 @@ def reserve(kv_cache_shape: Tuple[int, ...], # (2, num_blocks, block_size, num_k
         )
 
     size = gpu_mem_bytes_per_layer_k_or_v * num_kv // dtype.itemsize
-    Config.set("layer_bytes", size * dtype.itemsize)
     raw_kv_tensors = allocator.reserve_kv_virtual_memory(size, dtype.itemsize, num_layers, blocks_dim_idx)
     
     actual_kvcache_shape: List[int] = list(kv_cache_shape)
@@ -164,12 +161,6 @@ def release_handles(count: int):
 def request_handle_and_map(count: int) :
     """请求句柄并提交map任务,用于global tensor"""
     return allocator.request_handle_and_map(count)
-
-def set_block_size_bytes(size: int):
-    allocator.set_block_size_bytes(size)
-
-def get_block_size_bytes() -> int:
-    return allocator.get_block_size_bytes()
 
 def post_init(tp_rank: int, tp_size: int, is_worker:bool = False):
     allocator.post_init(tp_rank, tp_size, is_worker)

@@ -177,9 +177,3 @@ class Allocator:
     def request_handle_and_map(self, count):
         return memory_api.request_memory_and_map(count)
     
-    # 存储每个block占用的字节数
-    def set_block_size_bytes(self, size: int):
-        self.block_size_bytes = size
-
-    def get_block_size_bytes(self) -> int:
-        return self.block_size_bytes

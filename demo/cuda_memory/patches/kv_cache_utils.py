@@ -78,8 +78,6 @@ class KVCacheUtilsPatch(BasePatch):
             
             # 3. 提取通用的 page_size_bytes
             page_size_bytes = get_uniform_page_size(kv_cache_specs)
-            from cuda_memory import set_block_size_bytes
-            set_block_size_bytes(page_size_bytes)
             
             num_blocks = aligned_total_memory_per_layer // page_size_bytes
             num_blocks = may_override_num_blocks(vllm_config, num_blocks)
