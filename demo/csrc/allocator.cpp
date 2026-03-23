@@ -336,9 +336,8 @@ void map_physical_handles(const std::vector<uint64_t>& offsets, const std::vecto
         throw std::invalid_argument("The number of offsets must match the number of handles.");
     }
 
-    int device = 0;
+    int device = g_allocator->get_device();
     size_t page_size = g_allocator->get_page_size();
-    cudaGetDevice(&device);
     
     CUmemAccessDesc accessDesc = {};
     accessDesc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;

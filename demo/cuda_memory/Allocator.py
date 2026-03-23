@@ -26,7 +26,7 @@ class Allocator:
         self._init_config = {
             "worker_id": worker_id,
             "page_size": page_size,
-            "logical_device_id": device_id,
+            "base_device": device_id,
             "virtual_size": virtual_size,
             "pid": os.getpid(),
         }
@@ -45,7 +45,8 @@ class Allocator:
         self._init_config["tp_size"] = tp_size
         self._init_config["tp_rank"] = tp_rank
         self._init_config["is_worker"] = is_worker
-        self._init_config["device_id"] = self._init_config["logical_device_id"] + tp_rank
+        self._init_config["logical_device_id"] = tp_rank
+        self._init_config["device_id"] = self._init_config["base_device"] + tp_rank
         
         master_pid = os.getppid() if is_worker else os.getpid()
         if tp_size > 1 and is_worker:
@@ -53,7 +54,7 @@ class Allocator:
             
         logger.info(f"[Allocator] Initializing with config: {self._init_config}")
 
-        if tp_size > 1 and not is_worker:
+        if (tp_size > 1 and not is_worker) or (tp_size == 1 and is_worker):
             return
         
 
