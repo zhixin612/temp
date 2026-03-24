@@ -70,6 +70,8 @@ void MemoryManager::init(int numPage) {
     prop.location.id = device;
     prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
 
+    auto start_time = std::chrono::steady_clock::now();
+
     for (int i = 0; i < numPage; ++i) {
         CUmemGenericAllocationHandle handle;
         checkCudaErrors(cuMemCreate(&handle, pageSize, &prop, 0));
@@ -78,7 +80,28 @@ void MemoryManager::init(int numPage) {
         
         all_pages.push_back({handle, fd, pageSize, i});
         free_queue.enqueue(i);
+
+        // 进度条与速率更新（降低刷新频率以减少 I/O 性能损耗）
+        if ((i + 1) % std::max(1, numPage / 100) == 0 || i == numPage - 1) {
+            auto current_time = std::chrono::steady_clock::now();
+            std::chrono::duration<double> elapsed = current_time - start_time;
+            double rate = (i + 1) / elapsed.count();
+            float progress = static_cast<float>(i + 1) / numPage;
+            
+            int barWidth = 50;
+            int pos = static_cast<int>(barWidth * progress);
+
+            std::cout << "[";
+            for (int j = 0; j < barWidth; ++j) {
+                if (j < pos) std::cout << "=";
+                else if (j == pos) std::cout << ">";
+                else std::cout << " ";
+            }
+            std::cout << "] " << static_cast<int>(progress * 100.0) << "% "
+                      << std::fixed << std::setprecision(2) << rate << " pages/s\r" << std::flush;
+        }
     }
+    std::cout << std::endl; // 结束进度条并换行
     LOGI("Initialized %d pages on device %d.", numPage, device);
     
     start();
@@ -195,6 +218,7 @@ void MemoryManager::start_register_server() {
             // TODO:现在回收页没去重，是否重复全靠两端代码实现保证，后续可以考虑加一个去重
             ctx->free_thread = std::thread([this, ctx]() {
                 std::vector<int> free_buffer(IpcUtils::SPSCRingBuffer::CAPACITY);
+                unsigned idle_rounds = 1;
 
                 while (ctx->active.load() && running.load()) {
                     size_t freed_in_batch = ctx->shm_free_req->pop_bulk(free_buffer.data(), free_buffer.size());
@@ -212,8 +236,9 @@ void MemoryManager::start_register_server() {
                         
                         // 2. 回收到全局物理池
                         free_queue.enqueue_bulk(free_buffer.data(), freed_in_batch);
+                        cpu_idle_reset(idle_rounds);
                     } else {
-                        CPU_PAUSE();
+                        cpu_idle_backoff(idle_rounds);
                     }
                 }
             });
@@ -224,6 +249,7 @@ void MemoryManager::start_register_server() {
                 std::vector<int> assigned_buffer(all_pages.size()); 
                 int alloc_count;
                 const size_t max_send = 16384;
+                unsigned idle_rounds = 1;
 
                 while (ctx->active.load() && running.load()) {
                     if (ctx->shm_alloc_req->pop(alloc_count)) {
@@ -248,7 +274,11 @@ void MemoryManager::start_register_server() {
                                 size_t chunk_size = std::min<size_t>(actual_count - s_cnt, max_send);
                                 size_t pushed = ctx->shm_alloc_res->push_bulk(assigned_buffer.data() + s_cnt, chunk_size);
                                 s_cnt += pushed;
-                                if (pushed < chunk_size) CPU_PAUSE();
+                                if (pushed < chunk_size) {
+                                    cpu_idle_backoff(idle_rounds);
+                                } else {
+                                    cpu_idle_reset(idle_rounds);
+                                }
                             }
 
                             // 2. 修复记账泄漏：使用统一的 flag 判断是否成功挂载到上下文中
@@ -273,9 +303,10 @@ void MemoryManager::start_register_server() {
                             } else {
                                 LOGI("worker %s PUSH: successfully dispatched %zu pages", ctx->identity.c_str(), actual_count);
                             }
+                            cpu_idle_reset(idle_rounds);
                         }
                     } else {
-                        CPU_PAUSE();
+                        cpu_idle_backoff(idle_rounds);
                     }
                 }
             });
@@ -291,6 +322,10 @@ void MemoryManager::start_register_server() {
                     try {
                         if (hb_sock.recv(msg, zmq::recv_flags::none)) {
                             hb_sock.send(zmq::buffer("ACK"), zmq::send_flags::none);
+                            if (msg.to_string() == "BYE") {
+                                ctx->active.store(false);
+                                break;
+                            }
                         } else {
                             LOGW("Worker %s lost heartbeat timeout!", worker_id.c_str());
                             ctx->active.store(false);
@@ -386,7 +421,7 @@ int main(int argc, char* argv[]) {
     }
 
     // 4. 计算目标分配页数 (占据总显存的 95%)
-    size_t target_bytes = static_cast<size_t>(total_bytes * 0.1);
+    size_t target_bytes = static_cast<size_t>(total_bytes * 0.95);
     int total_pages = static_cast<int>(target_bytes / page_size);
 
     if (total_pages <= 0) {
@@ -394,7 +429,7 @@ int main(int argc, char* argv[]) {
         return -1;
     }
     if (target_bytes > free_bytes) {
-        std::string err_msg = "Cannot allocate 10% of total memory. Target: " 
+        std::string err_msg = "Cannot allocate 95% of total memory. Target: " 
                             + std::to_string(target_bytes / (1024*1024)) + " MB, "
                             "but only " + std::to_string(free_bytes / (1024*1024)) + " MB is free.";
         std::cerr << "[Error] " << err_msg << "\n";
@@ -406,7 +441,7 @@ int main(int argc, char* argv[]) {
     std::cout << "[MemoryManager] Target Device    : " << device_id << "\n";
     std::cout << "[MemoryManager] Total GPU Memory : " << total_bytes / (1024 * 1024) << " MB\n";
     std::cout << "[MemoryManager] Free GPU Memory  : " << free_bytes / (1024 * 1024) << " MB\n";
-    std::cout << "[MemoryManager] Target (10%)     : " << target_bytes / (1024 * 1024) << " MB\n";
+    std::cout << "[MemoryManager] Target (95%)     : " << target_bytes / (1024 * 1024) << " MB\n";
     std::cout << "[MemoryManager] Total Pages      : " << total_pages << "\n";
     std::cout << "==========================================\n";
 

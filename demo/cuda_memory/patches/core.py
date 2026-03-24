@@ -17,7 +17,7 @@ class EngineCorePatch(BasePatch):
         if EngineCore is None:
             return False
 
-        unpatch = [self.patch_init]
+        unpatch = [self.patch_init, self.patch_shutdown]
 
         success = True
 
@@ -63,4 +63,22 @@ class EngineCorePatch(BasePatch):
 
         self._mark_as_patched(_patched_init, "__init__")
         EngineCore.__init__ = _patched_init
+        return True
+
+    def patch_shutdown(self, EngineCore) -> bool:
+        if self._is_already_patched(EngineCore.shutdown, "shutdown"):
+            return True
+
+        original_shutdown = EngineCore.shutdown
+
+        def _patched_shutdown(self_engine):
+            from cuda_memory import shutdown as cuda_memory_shutdown
+
+            try:
+                return original_shutdown(self_engine)
+            finally:
+                cuda_memory_shutdown()
+
+        self._mark_as_patched(_patched_shutdown, "shutdown")
+        EngineCore.shutdown = _patched_shutdown
         return True

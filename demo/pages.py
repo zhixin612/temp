@@ -309,6 +309,8 @@ def test_bypass_allocation_trigger():
 # 核心测试套件 9: 张量分配延迟性能基准测试 (Latency Benchmark)
 # =====================================================================
 def test_allocation_latency(warmup=10, iterations=100, gap=0.1):
+    from cuda_memory import post_init
+    post_init(0, 1, False)
     print("\n" + "="*80)
     print(f">>> Phase 9: Allocation Latency Benchmark ({warmup} warmups, {iterations} iters) <<<")
     print("="*80)

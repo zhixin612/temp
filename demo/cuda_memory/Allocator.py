@@ -1,3 +1,4 @@
+import atexit
 import os
 import threading
 import zmq
@@ -37,6 +38,9 @@ class Allocator:
         self.push_socket = None
         self.listen_thread = None
         self.listener_running = False
+        self.native_initialized = False
+        self._post_init_signature = None
+        atexit.register(self.shutdown)
         
     def post_init(
             self, 
@@ -58,7 +62,25 @@ class Allocator:
 
         if (tp_size > 1 and not is_worker) or (tp_size == 1 and is_worker):
             return
-        
+
+        init_signature = (
+            self._init_config["worker_id"],
+            self._init_config["page_size"],
+            self._init_config["device_id"],
+            self._init_config["logical_device_id"],
+            self._init_config["virtual_size"],
+            tp_rank,
+            tp_size,
+            is_worker,
+        )
+
+        if self.native_initialized and self._post_init_signature == init_signature:
+            logger.info("[Allocator] Reusing existing native allocator state.")
+            return
+
+        if self.native_initialized:
+            logger.warning("[Allocator] Reinitializing allocator with a new config; shutting down old state first.")
+            self.shutdown()
 
         logger.info("start to init allocator")
         memory_api.init_allocator(
@@ -74,6 +96,8 @@ class Allocator:
         print("[VMM Allocator] Success!")
         
         Allocator._init_info = self._init_config.copy()
+        self.native_initialized = True
+        self._post_init_signature = init_signature
 
         self.request_handle_and_map(30 * 512)
 
@@ -81,15 +105,20 @@ class Allocator:
             self._start_zmq_listener(master_pid)
 
     def _start_zmq_listener(self, master_pid: int):
+        if self.listener_running:
+            return
+
         self.zmq_context = zmq.Context()
         self.sub_socket = self.zmq_context.socket(zmq.SUB)
         self.sub_socket.setsockopt(zmq.LINGER, 0)
+        self.sub_socket.setsockopt(zmq.RCVTIMEO, 1000)
         ipc_path = f"ipc:///tmp/vmm_pool_{master_pid}.sock"
         self.sub_socket.connect(ipc_path)
         self.sub_socket.setsockopt_string(zmq.SUBSCRIBE, "")
 
         self.push_socket = self.zmq_context.socket(zmq.PUSH)
         self.push_socket.setsockopt(zmq.LINGER, 0)
+        self.push_socket.setsockopt(zmq.SNDTIMEO, 1000)
         ack_ipc_path = f"ipc:///tmp/vmm_pool_ack_{master_pid}.sock"
         self.push_socket.connect(ack_ipc_path)
         
@@ -154,6 +183,8 @@ class Allocator:
                     raise ValueError(f"Unknown command: {cmd}")
 
                 self._send_ack(op_id, cmd, "OK")
+            except zmq.Again:
+                continue
             except Exception as e:
                 if not self.listener_running:
                     break
@@ -164,6 +195,43 @@ class Allocator:
                     "ERROR",
                     str(e),
                 )
+
+    def shutdown(self):
+        self.listener_running = False
+
+        if self.sub_socket is not None:
+            try:
+                self.sub_socket.close(linger=0)
+            except Exception:
+                pass
+            self.sub_socket = None
+
+        if self.push_socket is not None:
+            try:
+                self.push_socket.close(linger=0)
+            except Exception:
+                pass
+            self.push_socket = None
+
+        if self.zmq_context is not None:
+            try:
+                self.zmq_context.term()
+            except Exception:
+                pass
+            self.zmq_context = None
+
+        if self.listen_thread is not None and self.listen_thread.is_alive():
+            self.listen_thread.join()
+        self.listen_thread = None
+
+        self.offset_to_handle_id.clear()
+
+        if self.native_initialized:
+            try:
+                memory_api.release_allocator()
+            finally:
+                self.native_initialized = False
+                self._post_init_signature = None
     
     @classmethod
     def get_init_info(cls) -> Optional[Dict[str, Any]]:

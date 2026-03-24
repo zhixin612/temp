@@ -1,5 +1,6 @@
 import math
 import os
+import atexit
 from typing import List, Optional, Dict, Any, Tuple
 import warnings
 
@@ -63,7 +64,8 @@ __all__ = [
     'release_handles_by_ids',
     'release_handles',
     'request_handle_and_map',
-    'post_init'
+    'post_init',
+    'shutdown',
 ]
 
 # 导出实例（自动初始化）
@@ -164,5 +166,10 @@ def request_handle_and_map(count: int) :
 
 def post_init(tp_rank: int, tp_size: int, is_worker:bool = False):
     allocator.post_init(tp_rank, tp_size, is_worker)
+
+def shutdown():
+    allocator.shutdown()
+
+atexit.register(shutdown)
 
 from .block_pool import VMMBlockPool

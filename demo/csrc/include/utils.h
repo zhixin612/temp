@@ -4,6 +4,8 @@
 #include <iostream>
 #include <cstdio>  // 必需，为了 printf/fprintf
 #include <cstdlib>
+#include <chrono>
+#include <thread>
 #include <cuda_runtime.h>
 #include <cuda.h>
 #include <cassert>
@@ -52,9 +54,26 @@
 #elif defined(__aarch64__) || defined(__arm__)
     #define CPU_PAUSE() asm volatile("yield" ::: "memory")
 #else
-    #include <thread>
     #define CPU_PAUSE() std::this_thread::yield()
 #endif
+
+inline void cpu_idle_backoff(unsigned& idle_rounds) {
+    if (idle_rounds < 64) {
+        ++idle_rounds;
+        CPU_PAUSE();
+        return;
+    }
+
+    if (idle_rounds < 1024) {
+        idle_rounds *= 2;
+        if (idle_rounds > 1024) idle_rounds = 1024;
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(50));
+}
+
+inline void cpu_idle_reset(unsigned& idle_rounds) {
+    idle_rounds = 1;
+}
 
 #define checkCudaErrors(val) check((val), #val, __FILE__, __LINE__)
 

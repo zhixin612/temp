@@ -3,6 +3,7 @@
 #include <vector>
 #include <string>
 #include <sstream>
+#include <iomanip>
 #include <chrono>
 #include <thread>
 #include <atomic>
@@ -138,8 +139,9 @@ void Worker::connectToServer(int physical_device) {
     strncpy(addr.sun_path, uds_path.c_str(), sizeof(addr.sun_path) - 1);
 
     LOGI("Connecting to UDS: %s", uds_path.c_str());
+    unsigned connect_idle = 1;
     while (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-        CPU_PAUSE(); 
+        cpu_idle_backoff(connect_idle);
     }
     LOGI("Connecting to UDS: %s successfully. Start to receive fds.", uds_path.c_str());
 
@@ -202,13 +204,15 @@ void Worker::connectToServer(int physical_device) {
 void Worker::requestPages(int num_pages) {
     if (num_pages <= 0) return;
     // 只负责向请求队列推入需要的页数，不阻塞等待分配结果
+    unsigned idle_rounds = 1;
     while (!shm_alloc_req_to_mgr->push(num_pages)) {
-        CPU_PAUSE();
+        cpu_idle_backoff(idle_rounds);
     }
 }
 
 void Worker::pullAllocatedIdsLoop() {
     static thread_local int temp_buffer[IpcUtils::SPSCRingBuffer::CAPACITY];
+    unsigned idle_rounds = 1;
 
     while (running.load()) {
         AllocResponse header;
@@ -227,14 +231,15 @@ void Worker::pullAllocatedIdsLoop() {
                         // 将拿到的 ID 推入本地无锁队列
                         available_handle_ids.enqueue_bulk(temp_buffer, n);
                         fetched += n;
+                        cpu_idle_reset(idle_rounds);
                     } else {
-                        CPU_PAUSE();
+                        cpu_idle_backoff(idle_rounds);
                     }
                 }
             } 
         } else {
             // 如果队列空了，退让 CPU
-            CPU_PAUSE(); 
+            cpu_idle_backoff(idle_rounds); 
         }
     }
 }
@@ -248,6 +253,7 @@ size_t Worker::tryGetHandles(int num_pages, int* out_ptr) {
     
     // 记录上一次成功提取到数据的时间
     auto last_increase_time = std::chrono::steady_clock::now();
+    unsigned idle_rounds = 1;
 
     while (total_collected < target_num) {
         size_t needed = target_num - total_collected;
@@ -263,6 +269,7 @@ size_t Worker::tryGetHandles(int num_pages, int* out_ptr) {
             
             // 数量有增加，重置超时计时器
             last_increase_time = std::chrono::steady_clock::now();
+            cpu_idle_reset(idle_rounds);
         } else {
             // 没有提取到数据，检查时间
             auto now = std::chrono::steady_clock::now();
@@ -272,7 +279,7 @@ size_t Worker::tryGetHandles(int num_pages, int* out_ptr) {
             if (elapsed >= 10000) {
                 break;
             }
-            // CPU_PAUSE();
+            cpu_idle_backoff(idle_rounds);
         }
     }
     
@@ -282,10 +289,15 @@ size_t Worker::tryGetHandles(int num_pages, int* out_ptr) {
 void Worker::releasePagesById(const std::vector<int>& ids) {
     if (ids.empty()) return;
     size_t sent = 0;
+    unsigned idle_rounds = 1;
     while (running.load() && sent < ids.size()) {
         size_t pushed = shm_free_req_to_mgr->push_bulk(ids.data() + sent, ids.size() - sent);
         sent += pushed;
-        if (pushed == 0) CPU_PAUSE();
+        if (pushed == 0) {
+            cpu_idle_backoff(idle_rounds);
+        } else {
+            cpu_idle_reset(idle_rounds);
+        }
     }
 }
 
@@ -305,6 +317,13 @@ void Worker::heartbeatLoop(const std::string& endpoint) {
         } catch (...) {}
         std::this_thread::sleep_for(std::chrono::seconds(2));
     }
+
+    try {
+        hb_sock.send(zmq::buffer("BYE"), zmq::send_flags::none);
+        zmq::message_t reply;
+        auto res_hb = hb_sock.recv(reply, zmq::recv_flags::none);
+        (void)res_hb;
+    } catch (...) {}
 }
 
 #ifdef WORKER_TEST_MAIN

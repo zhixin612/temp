@@ -19,6 +19,7 @@ class GPUWorkerPatch(BasePatch):
         unpatch = [
             self.patch_determine_available_memory,
             self.patch_init_device,
+            self.patch_shutdown,
         ]
 
         success = True
@@ -89,4 +90,22 @@ class GPUWorkerPatch(BasePatch):
 
         self._mark_as_patched(_patched_init_device, "init_device")
         GPUWorker.init_device = _patched_init_device
+        return True
+
+    def patch_shutdown(self, GPUWorker) -> bool:
+        if self._is_already_patched(GPUWorker.shutdown, "shutdown"):
+            return True
+
+        original_shutdown = GPUWorker.shutdown
+
+        def _patched_shutdown(self):
+            from cuda_memory import shutdown as cuda_memory_shutdown
+
+            try:
+                return original_shutdown(self)
+            finally:
+                cuda_memory_shutdown()
+
+        self._mark_as_patched(_patched_shutdown, "shutdown")
+        GPUWorker.shutdown = _patched_shutdown
         return True
