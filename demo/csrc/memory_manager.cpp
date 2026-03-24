@@ -386,7 +386,7 @@ int main(int argc, char* argv[]) {
     }
 
     // 4. 计算目标分配页数 (占据总显存的 95%)
-    size_t target_bytes = static_cast<size_t>(total_bytes * 0.3);
+    size_t target_bytes = static_cast<size_t>(total_bytes * 0.1);
     int total_pages = static_cast<int>(target_bytes / page_size);
 
     if (total_pages <= 0) {
@@ -394,7 +394,7 @@ int main(int argc, char* argv[]) {
         return -1;
     }
     if (target_bytes > free_bytes) {
-        std::string err_msg = "Cannot allocate 30% of total memory. Target: " 
+        std::string err_msg = "Cannot allocate 10% of total memory. Target: " 
                             + std::to_string(target_bytes / (1024*1024)) + " MB, "
                             "but only " + std::to_string(free_bytes / (1024*1024)) + " MB is free.";
         std::cerr << "[Error] " << err_msg << "\n";
@@ -406,7 +406,7 @@ int main(int argc, char* argv[]) {
     std::cout << "[MemoryManager] Target Device    : " << device_id << "\n";
     std::cout << "[MemoryManager] Total GPU Memory : " << total_bytes / (1024 * 1024) << " MB\n";
     std::cout << "[MemoryManager] Free GPU Memory  : " << free_bytes / (1024 * 1024) << " MB\n";
-    std::cout << "[MemoryManager] Target (30%)     : " << target_bytes / (1024 * 1024) << " MB\n";
+    std::cout << "[MemoryManager] Target (10%)     : " << target_bytes / (1024 * 1024) << " MB\n";
     std::cout << "[MemoryManager] Total Pages      : " << total_pages << "\n";
     std::cout << "==========================================\n";
 

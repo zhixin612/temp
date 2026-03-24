@@ -34,7 +34,9 @@ class Allocator:
         self.offset_to_handle_id: Dict[int, int] = {}
         self.zmq_context = None
         self.sub_socket = None
+        self.push_socket = None
         self.listen_thread = None
+        self.listener_running = False
         
     def post_init(
             self, 
@@ -81,23 +83,54 @@ class Allocator:
     def _start_zmq_listener(self, master_pid: int):
         self.zmq_context = zmq.Context()
         self.sub_socket = self.zmq_context.socket(zmq.SUB)
+        self.sub_socket.setsockopt(zmq.LINGER, 0)
         ipc_path = f"ipc:///tmp/vmm_pool_{master_pid}.sock"
         self.sub_socket.connect(ipc_path)
         self.sub_socket.setsockopt_string(zmq.SUBSCRIBE, "")
+
+        self.push_socket = self.zmq_context.socket(zmq.PUSH)
+        self.push_socket.setsockopt(zmq.LINGER, 0)
+        ack_ipc_path = f"ipc:///tmp/vmm_pool_ack_{master_pid}.sock"
+        self.push_socket.connect(ack_ipc_path)
         
+        self.listener_running = True
         self.listen_thread = threading.Thread(target=self._zmq_listener_loop, daemon=True)
         self.listen_thread.start()
-        logger.info(f"[Allocator] ZMQ listener started on {ipc_path}")
+        logger.info(f"[Allocator] ZMQ listener started on {ipc_path}, ACK channel {ack_ipc_path}")
+
+    def _send_ack(self, op_id: Optional[str], cmd: Optional[str], status: str, error: Optional[str] = None):
+        if self.push_socket is None or not op_id:
+            return
+
+        payload = {
+            "op_id": op_id,
+            "cmd": cmd,
+            "status": status,
+            "worker_id": self._init_config.get("worker_id"),
+            "rank": self._init_config.get("tp_rank"),
+            "pid": os.getpid(),
+        }
+        if error is not None:
+            payload["error"] = error
+        try:
+            self.push_socket.send_string(json.dumps(payload))
+        except Exception as e:
+            if self.listener_running:
+                logger.error(f"[Allocator] Failed to send ACK for op_id={op_id}: {e}")
 
     def _zmq_listener_loop(self):
-        while True:
+        while self.listener_running:
+            cmd = None
+            op_id = None
             try:
                 msg_str = self.sub_socket.recv_string()
                 msg = json.loads(msg_str)
                 cmd = msg.get("cmd")
+                op_id = msg.get("op_id")
                 offsets = msg.get("offsets", [])
 
                 if not offsets:
+                    self._send_ack(op_id, cmd, "OK")
                     continue
 
                 if cmd == "MAP":
@@ -117,9 +150,20 @@ class Allocator:
                     
                     if ids_to_release:
                         self.release_handles_by_ids(ids_to_release)
-                        
+                else:
+                    raise ValueError(f"Unknown command: {cmd}")
+
+                self._send_ack(op_id, cmd, "OK")
             except Exception as e:
+                if not self.listener_running:
+                    break
                 logger.error(f"[Allocator] ZMQ listener error: {e}")
+                self._send_ack(
+                    op_id,
+                    cmd,
+                    "ERROR",
+                    str(e),
+                )
     
     @classmethod
     def get_init_info(cls) -> Optional[Dict[str, Any]]:
