@@ -57,6 +57,8 @@ public:
 
     // 启动管理器的主循环与独立服务
     void start();
+    std::vector<double> init_rates;
+    void save_rates_to_file(const std::string& filename);
 
 private:
     void init(int numPage);
