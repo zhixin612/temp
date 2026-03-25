@@ -3,8 +3,6 @@
 #include <chrono>
 #include <csignal>
 #include <cstring> 
-#include <fstream>
-#include <string>
 
 // System headers
 #include <sys/socket.h>
@@ -72,8 +70,6 @@ void MemoryManager::init(int numPage) {
     prop.location.id = device;
     prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
 
-    auto start_time = std::chrono::steady_clock::now();
-
     for (int i = 0; i < numPage; ++i) {
         CUmemGenericAllocationHandle handle;
         checkCudaErrors(cuMemCreate(&handle, pageSize, &prop, 0));
@@ -82,31 +78,7 @@ void MemoryManager::init(int numPage) {
         
         all_pages.push_back({handle, fd, pageSize, i});
         free_queue.enqueue(i);
-
-        // 进度条与速率更新（降低刷新频率以减少 I/O 性能损耗）
-        if ((i + 1) % std::max(1, numPage / 100) == 0 || i == numPage - 1) {
-            auto current_time = std::chrono::steady_clock::now();
-            std::chrono::duration<double> elapsed = current_time - start_time;
-            double rate = (i + 1) / elapsed.count();
-
-            init_rates.push_back(rate);
-
-            float progress = static_cast<float>(i + 1) / numPage;
-            
-            int barWidth = 50;
-            int pos = static_cast<int>(barWidth * progress);
-
-            std::cout << "[";
-            for (int j = 0; j < barWidth; ++j) {
-                if (j < pos) std::cout << "=";
-                else if (j == pos) std::cout << ">";
-                else std::cout << " ";
-            }
-            std::cout << "] " << static_cast<int>(progress * 100.0) << "% "
-                      << std::fixed << std::setprecision(2) << rate << " pages/s\r" << std::flush;
-        }
     }
-    std::cout << std::endl; // 结束进度条并换行
     LOGI("Initialized %d pages on device %d.", numPage, device);
     
     start();
@@ -258,7 +230,30 @@ void MemoryManager::start_register_server() {
 
                 while (ctx->active.load() && running.load()) {
                     if (ctx->shm_alloc_req->pop(alloc_count)) {
+                        if (alloc_count <= 0) {
+                            cpu_idle_reset(idle_rounds);
+                            continue;
+                        }
+
+                        size_t available_pages = free_queue.size_approx();
+                        if (available_pages < static_cast<size_t>(alloc_count)) {
+                            LOGW("worker %s PUSH: rejecting request for %d pages, only %zu pages available.",
+                                 ctx->identity.c_str(), alloc_count, available_pages);
+                            cpu_idle_reset(idle_rounds);
+                            continue;
+                        }
+
                         size_t actual_count = free_queue.try_dequeue_bulk(assigned_buffer.data(), alloc_count);
+
+                        if (actual_count != static_cast<size_t>(alloc_count)) {
+                            if (actual_count > 0) {
+                                free_queue.enqueue_bulk(assigned_buffer.data(), actual_count);
+                            }
+                            LOGW("worker %s PUSH: rejecting request for %d pages after partial dequeue (%zu pages).",
+                                 ctx->identity.c_str(), alloc_count, actual_count);
+                            cpu_idle_reset(idle_rounds);
+                            continue;
+                        }
 
                         LOGI("worker %s PUSH: request for %d pages, send %zu pages.", ctx->identity.c_str(), alloc_count, actual_count);
                         
@@ -378,19 +373,6 @@ void MemoryManager::start_register_server() {
     }
 }
 
-void MemoryManager::save_rates_to_file(const std::string& filename) {
-    std::ofstream out(filename);
-    if (out.is_open()) {
-        for (double rate : init_rates) {
-            out << rate << "\n";
-        }
-        out.close();
-        std::cout << "[Info] Init rates successfully saved to " << filename << "\n";
-    } else {
-        std::cerr << "[Error] Failed to open file for writing: " << filename << "\n";
-    }
-}
-
 #include <atomic>
 std::atomic<bool> keep_running{true};
 
@@ -402,15 +384,12 @@ int main(int argc, char* argv[]) {
     // 忽略 SIGPIPE 信号，防止对端断开连接时导致服务端直接 Crash
     signal(SIGPIPE, SIG_IGN);
     
-    // 注册信号捕获
+    // 2. 注册信号捕获
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
 
-    // 1. 解析命令行参数获取 device_id 和占用比例 memory_ratio
+    // 1. 解析命令行参数获取 device_id，默认值为 0
     int device_id = 0;
-    double memory_ratio = 0.95; // 默认 0.95
-    std::string output_file = ""; 
-
     if (argc > 1) {
         try {
             device_id = std::stoi(argv[1]);
@@ -421,24 +400,6 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    if (argc > 2) {
-        try {
-            memory_ratio = std::stod(argv[2]);
-            if (memory_ratio <= 0.0 || memory_ratio > 1.0) {
-                std::cerr << "[Warning] Ratio out of bounds (0, 1]. Using default 0.95.\n";
-                memory_ratio = 0.95;
-            }
-        } catch (const std::exception& e) {
-            std::cerr << "[Warning] Invalid ratio argument: " << argv[2] 
-                      << ". Using default 0.95.\n";
-            memory_ratio = 0.95;
-        }
-    }
-
-    if (argc > 3) {
-        output_file = argv[3];
-    }
-
     // 2. [极其重要] 在获取显存信息前，必须先切换到目标显卡的 CUDA 上下文
     cudaError_t err = cudaSetDevice(device_id);
     if (err != cudaSuccess) {
@@ -447,7 +408,7 @@ int main(int argc, char* argv[]) {
         return -1;
     }
 
-    size_t page_size = 2 * 1024 * 1024; 
+    size_t page_size = 2 * 1024 * 1024; // 2MB 
     size_t free_bytes = 0;
     size_t total_bytes = 0;
 
@@ -459,8 +420,8 @@ int main(int argc, char* argv[]) {
         return -1;
     }
 
-    // 4. 计算目标分配页数 (占据总显存的指定比例)
-    size_t target_bytes = static_cast<size_t>(total_bytes * memory_ratio);
+    // 4. 计算目标分配页数 (占据总显存的 95%)
+    size_t target_bytes = static_cast<size_t>(total_bytes * 0.3);
     int total_pages = static_cast<int>(target_bytes / page_size);
 
     if (total_pages <= 0) {
@@ -468,7 +429,7 @@ int main(int argc, char* argv[]) {
         return -1;
     }
     if (target_bytes > free_bytes) {
-        std::string err_msg = "Cannot allocate " + std::to_string(memory_ratio * 100) + "% of total memory. Target: " 
+        std::string err_msg = "Cannot allocate 30% of total memory. Target: " 
                             + std::to_string(target_bytes / (1024*1024)) + " MB, "
                             "but only " + std::to_string(free_bytes / (1024*1024)) + " MB is free.";
         std::cerr << "[Error] " << err_msg << "\n";
@@ -478,10 +439,9 @@ int main(int argc, char* argv[]) {
     // 5. 打印状态信息
     std::cout << "==========================================\n";
     std::cout << "[MemoryManager] Target Device    : " << device_id << "\n";
-    std::cout << "[MemoryManager] Memory Ratio     : " << memory_ratio * 100 << "%\n";
     std::cout << "[MemoryManager] Total GPU Memory : " << total_bytes / (1024 * 1024) << " MB\n";
     std::cout << "[MemoryManager] Free GPU Memory  : " << free_bytes / (1024 * 1024) << " MB\n";
-    std::cout << "[MemoryManager] Target (" << memory_ratio * 100 << "%)     : " << target_bytes / (1024 * 1024) << " MB\n";
+    std::cout << "[MemoryManager] Target (30%)     : " << target_bytes / (1024 * 1024) << " MB\n";
     std::cout << "[MemoryManager] Total Pages      : " << total_pages << "\n";
     std::cout << "==========================================\n";
 
@@ -489,16 +449,12 @@ int main(int argc, char* argv[]) {
     try {
         MemoryManager manager(total_pages, page_size, device_id); 
         
+        // 3. 将 while (true) 修改为检查全局标志
         while (keep_running.load()) { 
             std::this_thread::sleep_for(std::chrono::milliseconds(500)); 
         }
         
         std::cout << "\n[Info] Shutting down memory manager...\n";
-
-        if (!output_file.empty()) {
-            manager.save_rates_to_file(output_file);
-        }
-
     } catch (const std::exception& e) {
         std::cerr << "[Fatal Error] Manager crashed: " << e.what() << "\n";
         return -1;

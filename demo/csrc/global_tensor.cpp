@@ -103,6 +103,89 @@ void GlobalTensor::add_pending_map_pages(size_t count) {
     pending_map_pages.fetch_add(count, std::memory_order_release);
 }
 
+size_t GlobalTensor::get_required_pages(size_t size) {
+    if (size == 0) return 0;
+
+    constexpr size_t alignment = 512;
+    size_t page_sz = worker->getPageSize();
+
+    while (true) {
+        std::unique_lock<std::mutex> alock(alloc_mutex);
+        auto tensor = current_tensor;
+
+        size_t current_head = tensor->head.load(std::memory_order_relaxed);
+        size_t aligned_head = (current_head + alignment - 1) & ~(alignment - 1);
+        size_t new_head = aligned_head + size;
+
+        if (unlikely(new_head > tensor->capacity)) {
+            GTTask switch_task;
+            switch_task.type = GTTaskType::SWITCH_TENSOR;
+            submit_task(switch_task);
+
+            alock.unlock();
+            std::unique_lock<std::mutex> cv_lock(switch_cv_mutex);
+            switch_cv.wait(cv_lock, [this, tensor]() {
+                return this->current_tensor != tensor;
+            });
+            continue;
+        }
+
+        size_t current_tail;
+        size_t pending_bytes;
+        uint32_t seq;
+        do {
+            seq = worker_map_seqlock.load(std::memory_order_acquire);
+            if (seq & 1) {
+                std::this_thread::yield();
+                continue;
+            }
+            current_tail = tensor->tail.load(std::memory_order_acquire);
+            pending_bytes = pending_map_pages.load(std::memory_order_acquire) * page_sz;
+        } while (seq != worker_map_seqlock.load(std::memory_order_acquire));
+
+        size_t projected_tail = current_tail + pending_bytes;
+        if (projected_tail >= new_head) {
+            return 0;
+        }
+
+        size_t deficit_bytes = new_head - projected_tail;
+        return (deficit_bytes + page_sz - 1) / page_sz;
+    }
+}
+
+size_t GlobalTensor::get_available_memory() {
+    constexpr size_t alignment = 512;
+    size_t page_sz = worker->getPageSize();
+
+    while (true) {
+        std::unique_lock<std::mutex> alock(alloc_mutex);
+        auto tensor = current_tensor;
+
+        size_t current_head = tensor->head.load(std::memory_order_relaxed);
+        size_t aligned_head = (current_head + alignment - 1) & ~(alignment - 1);
+
+        size_t current_tail;
+        size_t pending_bytes;
+        uint32_t seq;
+        do {
+            seq = worker_map_seqlock.load(std::memory_order_acquire);
+            if (seq & 1) {
+                std::this_thread::yield();
+                continue;
+            }
+            current_tail = tensor->tail.load(std::memory_order_acquire);
+            pending_bytes = pending_map_pages.load(std::memory_order_acquire) * page_sz;
+        } while (seq != worker_map_seqlock.load(std::memory_order_acquire));
+
+        size_t projected_tail = current_tail + pending_bytes;
+        if (projected_tail <= aligned_head) {
+            return 0;
+        }
+
+        return projected_tail - aligned_head;
+    }
+}
+
 void* GlobalTensor::malloc(
         size_t size, 
         cudaStream_t stream, 

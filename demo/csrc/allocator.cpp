@@ -55,6 +55,7 @@ CUDAAllocator::CUDAAllocator(
     DRIVER_CHECK(cuMemAddressFree(temp_ptr, page_size));
 
     global_tensor = new GlobalTensor(&worker, worker.getCachedHandles(), this->device, virtual_size);
+    prime_handle_pool();
 }
 
 CUDAAllocator::~CUDAAllocator() {
@@ -70,19 +71,75 @@ void* CUDAAllocator::malloc(ssize_t size, int device, cudaStream_t stream) {
     std::vector<int> alloc_page_ids;
     ptr = global_tensor->malloc(size, stream, alloc_page_ids);
 
+    if (!ptr && ensure_allocation_capacity(size)) {
+        alloc_page_ids.clear();
+        ptr = global_tensor->malloc(size, stream, alloc_page_ids);
+    }
+
     if (likely(ptr)) {
-        std::lock_guard<std::mutex> map_lock(map_mutex);
-        PtrMeta& meta = page_map[ptr];
-        meta.ptr = ptr;
-        meta.size = size;
-        meta.alloc_size = size; 
-        meta.device = device;
-        meta.page_ids = std::make_shared<std::vector<int>>(std::move(alloc_page_ids));
+        {
+            std::lock_guard<std::mutex> map_lock(map_mutex);
+            PtrMeta& meta = page_map[ptr];
+            meta.ptr = ptr;
+            meta.size = size;
+            meta.alloc_size = size; 
+            meta.device = device;
+            meta.page_ids = std::make_shared<std::vector<int>>(std::move(alloc_page_ids));
+        }
+        maybe_refill_handle_pool();
     } else {
         throw std::runtime_error("CUDA Out Of Memory: Failed to get enough physical pages from Manager.");
     }
 
     return ptr;
+}
+
+size_t CUDAAllocator::bytes_to_pages(size_t bytes) const {
+    if (bytes == 0) return 0;
+    return (bytes + page_size - 1) / page_size;
+}
+
+void CUDAAllocator::prime_handle_pool() {
+    size_t fetched = request_memory_and_map(static_cast<int>(kHighHandleWatermark));
+    if (fetched == 0) {
+        request_memory_and_map(static_cast<int>(kLowHandleWatermark));
+    }
+}
+
+void CUDAAllocator::maybe_refill_handle_pool() {
+    size_t available_pages = bytes_to_pages(global_tensor->get_available_memory());
+    if (available_pages >= kLowHandleWatermark) {
+        return;
+    }
+
+    size_t refill_pages = kHighHandleWatermark - available_pages;
+    size_t minimum_refill = kLowHandleWatermark - available_pages;
+    if (refill_pages == 0) {
+        return;
+    }
+
+    size_t fetched = request_memory_and_map(static_cast<int>(refill_pages));
+    if (fetched == 0 && minimum_refill > 0 && minimum_refill != refill_pages) {
+        fetched = request_memory_and_map(static_cast<int>(minimum_refill));
+        refill_pages = minimum_refill;
+    }
+
+    if (fetched > 0 && fetched < refill_pages) {
+        LOGW("Allocator watermark refill fetched %zu/%zu pages.", fetched, refill_pages);
+    }
+}
+
+bool CUDAAllocator::ensure_allocation_capacity(size_t size) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        size_t missing_pages = global_tensor->get_required_pages(size);
+        if (missing_pages == 0) {
+            return true;
+        }
+
+        request_memory_and_map(static_cast<int>(missing_pages));
+    }
+
+    return global_tensor->get_required_pages(size) == 0;
 }
 
 void CUDAAllocator::free(void* ptr, size_t size, int device, cudaStream_t stream) {
@@ -149,13 +206,25 @@ std::vector<std::pair<int, uint64_t>> CUDAAllocator::get_handles_and_ids(int cou
 
 // 请求一定数量的显存，并提交 map 任务 (扩容)
 size_t CUDAAllocator::request_memory_and_map(int count) {
-    if (count <= 0) return -1;
+    if (count <= 0) return 0;
     
     // 向 Manager 请求物理页
     worker.requestPages(count);
     
     std::vector<int> ids(count);
-    size_t fetched = worker.tryGetHandles(count, ids.data());
+    size_t fetched = 0;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+
+    while (fetched < static_cast<size_t>(count)) {
+        fetched += worker.tryGetHandles(count - fetched, ids.data() + fetched);
+        if (fetched >= static_cast<size_t>(count)) {
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+        std::this_thread::yield();
+    }
     
     if (fetched > 0) {
         ids.resize(fetched);
@@ -173,6 +242,10 @@ size_t CUDAAllocator::request_memory_and_map(int count) {
             map_task.page_ids = std::vector<int>(ids.begin() + i, ids.begin() + i + chunk_size);
             global_tensor->submit_task(map_task);
         }
+    }
+
+    if (fetched > 0 && fetched < static_cast<size_t>(count)) {
+        LOGW("Requested %d pages from manager, but only fetched %zu before timeout.", count, fetched);
     }
 
     return fetched;

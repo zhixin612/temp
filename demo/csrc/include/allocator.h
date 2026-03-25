@@ -69,6 +69,11 @@ public:
 
 
 private:
+    void prime_handle_pool();
+    void maybe_refill_handle_pool();
+    bool ensure_allocation_capacity(size_t size);
+    size_t bytes_to_pages(size_t bytes) const;
+
     int physical_device;
     int device;
     int init_handles; 
@@ -85,6 +90,9 @@ private:
     std::mutex malloc_mutex;
     std::mutex map_mutex;
     std::unordered_map<void*, PtrMeta> page_map;
+
+    static constexpr size_t kLowHandleWatermark = 100;
+    static constexpr size_t kHighHandleWatermark = 200;
 };
 
 void init_allocator(

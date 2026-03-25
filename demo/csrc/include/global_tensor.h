@@ -184,6 +184,7 @@ public:
     // 暴露给 Allocator 使用，用于提交 Bypass 回收的 MAP 任务
     void add_pending_map_pages(size_t count); 
 
+    size_t get_required_pages(size_t size);
     size_t reclaim_to_worker(size_t target_count);
 
     inline size_t get_MAX_MAP_BATCH() {

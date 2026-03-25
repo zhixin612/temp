@@ -99,8 +99,6 @@ class Allocator:
         self.native_initialized = True
         self._post_init_signature = init_signature
 
-        self.request_handle_and_map(30 * 512)
-
         if tp_size > 1:
             self._start_zmq_listener(master_pid)
 
