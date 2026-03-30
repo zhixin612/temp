@@ -70,17 +70,41 @@ void MemoryManager::init(int numPage) {
     prop.location.id = device;
     prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
 
+    auto start_time = std::chrono::steady_clock::now();
+
     for (int i = 0; i < numPage; ++i) {
         CUmemGenericAllocationHandle handle;
         checkCudaErrors(cuMemCreate(&handle, pageSize, &prop, 0));
         int fd = -1;
         DRIVER_CHECK(cuMemExportToShareableHandle((void*)&fd, handle, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0));
-        
+
         all_pages.push_back({handle, fd, pageSize, i});
         free_queue.enqueue(i);
+
+        // 进度条与速率更新（降低刷新频率以减少 I/O 性能损耗）
+        if ((i + 1) % std::max(1, numPage / 100) == 0 || i == numPage - 1) {
+            auto current_time = std::chrono::steady_clock::now();
+            std::chrono::duration<double> elapsed = current_time - start_time;
+            double rate = (i + 1) / elapsed.count();
+
+            float progress = static_cast<float>(i + 1) / numPage;
+
+            int barWidth = 50;
+            int pos = static_cast<int>(barWidth * progress);
+
+            std::cout << "[";
+            for (int j = 0; j < barWidth; ++j) {
+                if (j < pos) std::cout << "=";
+                else if (j == pos) std::cout << ">";
+                else std::cout << " ";
+            }
+            std::cout << "] " << static_cast<int>(progress * 100.0) << "% "
+                      << std::fixed << std::setprecision(2) << rate << " pages/s\r" << std::flush;
+        }
     }
+    std::cout << std::endl; // 结束进度条并换行
     LOGI("Initialized %d pages on device %d.", numPage, device);
-    
+
     start();
 }
 
@@ -399,6 +423,16 @@ int main(int argc, char* argv[]) {
             device_id = 0;
         }
     }
+    double memory_usage = 0.95;
+    if (argc > 2) {
+        try {
+            memory_usage = std::stod(argv[2]);
+        } catch (const std::exception& e) {
+            std::cerr << "[Warning] Invalid memory usage: " << argv[2] 
+                      << ". Using default 0.95.\n";
+            memory_usage = 0.95;
+        }
+    }
 
     // 2. [极其重要] 在获取显存信息前，必须先切换到目标显卡的 CUDA 上下文
     cudaError_t err = cudaSetDevice(device_id);
@@ -421,7 +455,7 @@ int main(int argc, char* argv[]) {
     }
 
     // 4. 计算目标分配页数 (占据总显存的 95%)
-    size_t target_bytes = static_cast<size_t>(total_bytes * 0.3);
+    size_t target_bytes = static_cast<size_t>(total_bytes * memory_usage);
     int total_pages = static_cast<int>(target_bytes / page_size);
 
     if (total_pages <= 0) {
@@ -429,10 +463,9 @@ int main(int argc, char* argv[]) {
         return -1;
     }
     if (target_bytes > free_bytes) {
-        std::string err_msg = "Cannot allocate 30% of total memory. Target: " 
-                            + std::to_string(target_bytes / (1024*1024)) + " MB, "
-                            "but only " + std::to_string(free_bytes / (1024*1024)) + " MB is free.";
-        std::cerr << "[Error] " << err_msg << "\n";
+        std::cerr << "[Error] Cannot allocate " << (memory_usage * 100) 
+                << "% of total memory. Target: " << (target_bytes / (1024 * 1024)) 
+                << " MB, but only " << (free_bytes / (1024 * 1024)) << " MB is free.\n";
         return -1;
     }
 
@@ -441,7 +474,7 @@ int main(int argc, char* argv[]) {
     std::cout << "[MemoryManager] Target Device    : " << device_id << "\n";
     std::cout << "[MemoryManager] Total GPU Memory : " << total_bytes / (1024 * 1024) << " MB\n";
     std::cout << "[MemoryManager] Free GPU Memory  : " << free_bytes / (1024 * 1024) << " MB\n";
-    std::cout << "[MemoryManager] Target (30%)     : " << target_bytes / (1024 * 1024) << " MB\n";
+    std::cout << "[MemoryManager] Target (" << memory_usage * 100 << "\%)     : " << target_bytes / (1024 * 1024) << " MB\n";
     std::cout << "[MemoryManager] Total Pages      : " << total_pages << "\n";
     std::cout << "==========================================\n";
 
