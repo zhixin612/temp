@@ -9,7 +9,7 @@ import torch
 # 导入子模块
 from .Allocator import Allocator
 from .utils import generate_worker_id, get_base_device
-from .config import Config  # 直接使用 config.py 的配置
+from .config import Config, MemoryManagerDeviceConfig  # 直接使用 config.py 的配置
 
 # 全局状态
 _instance: Optional[Allocator] = None
@@ -54,7 +54,11 @@ def is_initialized() -> bool:
 
 __all__ = [
     'is_initialized',
+    'Config',
+    'MemoryManager',
+    'MemoryManagerDeviceConfig',
     'VMMBlockPool',
+    'get_memory_manager',
     'reserve',
     'map_handle',
     'unmap_handle',
@@ -65,7 +69,9 @@ __all__ = [
     'release_handles',
     'request_handle_and_map',
     'post_init',
+    'start_memory_manager',
     'shutdown',
+    'shutdown_memory_manager',
 ]
 
 # 导出实例（自动初始化）
@@ -172,4 +178,8 @@ def shutdown():
 
 atexit.register(shutdown)
 
-from .block_pool import VMMBlockPool
+try:
+    from .block_pool import VMMBlockPool
+except ModuleNotFoundError:
+    VMMBlockPool = None
+from .manager import MemoryManager, get_memory_manager, start_memory_manager, shutdown_memory_manager

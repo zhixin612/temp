@@ -2,7 +2,9 @@
 #include <iostream>
 #include <chrono>
 #include <csignal>
-#include <cstring> 
+#include <cstring>
+#include <iomanip>
+#include <stdexcept>
 
 // System headers
 #include <sys/socket.h>
@@ -397,101 +399,82 @@ void MemoryManager::start_register_server() {
     }
 }
 
-#include <atomic>
-std::atomic<bool> keep_running{true};
-
-void signal_handler(int) {
-    keep_running.store(false);
-}
-
-int main(int argc, char* argv[]) {
-    // 忽略 SIGPIPE 信号，防止对端断开连接时导致服务端直接 Crash
-    signal(SIGPIPE, SIG_IGN);
-    
-    // 2. 注册信号捕获
-    signal(SIGINT, signal_handler);
-    signal(SIGTERM, signal_handler);
-
-    // 1. 解析命令行参数获取 device_id，默认值为 0
-    int device_id = 0;
-    if (argc > 1) {
-        try {
-            device_id = std::stoi(argv[1]);
-        } catch (const std::exception& e) {
-            std::cerr << "[Warning] Invalid device ID argument: " << argv[1] 
-                      << ". Using default device 0.\n";
-            device_id = 0;
-        }
+MemoryManagerLaunchInfo resolve_memory_manager_launch(const MemoryManagerLaunchConfig& config) {
+    if (config.page_size == 0) {
+        throw std::invalid_argument("page_size must be greater than 0");
     }
-    double memory_usage = 0.95;
-    if (argc > 2) {
-        try {
-            memory_usage = std::stod(argv[2]);
-        } catch (const std::exception& e) {
-            std::cerr << "[Warning] Invalid memory usage: " << argv[2] 
-                      << ". Using default 0.95.\n";
-            memory_usage = 0.95;
-        }
+    if (config.memory_usage <= 0.0 || config.memory_usage > 1.0) {
+        throw std::invalid_argument("memory_usage must be in the range (0, 1]");
     }
 
-    // 2. [极其重要] 在获取显存信息前，必须先切换到目标显卡的 CUDA 上下文
-    cudaError_t err = cudaSetDevice(device_id);
+    cudaError_t err = cudaSetDevice(config.device_id);
     if (err != cudaSuccess) {
-        std::cerr << "[Error] Failed to set CUDA device " << device_id 
-                  << ": " << cudaGetErrorString(err) << std::endl;
-        return -1;
+        throw std::runtime_error(
+            "Failed to set CUDA device " + std::to_string(config.device_id) +
+            ": " + cudaGetErrorString(err)
+        );
     }
 
-    size_t page_size = 2 * 1024 * 1024; // 2MB 
     size_t free_bytes = 0;
     size_t total_bytes = 0;
-
-    // 3. 获取目标显卡的显存信息
     err = cudaMemGetInfo(&free_bytes, &total_bytes);
     if (err != cudaSuccess) {
-        std::cerr << "[Error] Failed to get CUDA memory info: " 
-                  << cudaGetErrorString(err) << std::endl;
-        return -1;
+        throw std::runtime_error(
+            "Failed to get CUDA memory info: " + std::string(cudaGetErrorString(err))
+        );
     }
 
-    // 4. 计算目标分配页数 (占据总显存的 95%)
-    size_t target_bytes = static_cast<size_t>(total_bytes * memory_usage);
-    int total_pages = static_cast<int>(target_bytes / page_size);
-
+    size_t target_bytes = static_cast<size_t>(static_cast<double>(total_bytes) * config.memory_usage);
+    int total_pages = static_cast<int>(target_bytes / config.page_size);
     if (total_pages <= 0) {
-        std::cerr << "[Error] Calculated total pages is 0. Not enough GPU memory.\n";
-        return -1;
+        throw std::runtime_error("Calculated total pages is 0. Not enough GPU memory.");
     }
     if (target_bytes > free_bytes) {
-        std::cerr << "[Error] Cannot allocate " << (memory_usage * 100) 
-                << "% of total memory. Target: " << (target_bytes / (1024 * 1024)) 
-                << " MB, but only " << (free_bytes / (1024 * 1024)) << " MB is free.\n";
-        return -1;
+        throw std::runtime_error(
+            "Cannot allocate " + std::to_string(config.memory_usage * 100.0) +
+            "% of total memory on device " + std::to_string(config.device_id) +
+            ". Target: " + std::to_string(target_bytes / (1024 * 1024)) +
+            " MB, free: " + std::to_string(free_bytes / (1024 * 1024)) + " MB."
+        );
     }
 
-    // 5. 打印状态信息
-    std::cout << "==========================================\n";
-    std::cout << "[MemoryManager] Target Device    : " << device_id << "\n";
-    std::cout << "[MemoryManager] Total GPU Memory : " << total_bytes / (1024 * 1024) << " MB\n";
-    std::cout << "[MemoryManager] Free GPU Memory  : " << free_bytes / (1024 * 1024) << " MB\n";
-    std::cout << "[MemoryManager] Target (" << memory_usage * 100 << "\%)     : " << target_bytes / (1024 * 1024) << " MB\n";
-    std::cout << "[MemoryManager] Total Pages      : " << total_pages << "\n";
-    std::cout << "==========================================\n";
+    MemoryManagerLaunchInfo info;
+    info.device_id = config.device_id;
+    info.memory_usage = config.memory_usage;
+    info.page_size = config.page_size;
+    info.free_bytes = free_bytes;
+    info.total_bytes = total_bytes;
+    info.target_bytes = target_bytes;
+    info.total_pages = total_pages;
+    return info;
+}
 
-    // 6. 启动内存管理器，传入计算好的总页数、页大小以及指定的 device_id
-    try {
-        MemoryManager manager(total_pages, page_size, device_id); 
-        
-        // 3. 将 while (true) 修改为检查全局标志
-        while (keep_running.load()) { 
-            std::this_thread::sleep_for(std::chrono::milliseconds(500)); 
-        }
-        
-        std::cout << "\n[Info] Shutting down memory manager...\n";
-    } catch (const std::exception& e) {
-        std::cerr << "[Fatal Error] Manager crashed: " << e.what() << "\n";
-        return -1;
-    }
-    
-    return 0;
+void print_memory_manager_launch_info(const MemoryManagerLaunchInfo& info) {
+    std::cout << "==========================================\n";
+    std::cout << "[MemoryManager] Target Device    : " << info.device_id << "\n";
+    std::cout << "[MemoryManager] Total GPU Memory : " << info.total_bytes / (1024 * 1024) << " MB\n";
+    std::cout << "[MemoryManager] Free GPU Memory  : " << info.free_bytes / (1024 * 1024) << " MB\n";
+    std::cout << "[MemoryManager] Target (" << info.memory_usage * 100 << "%)     : "
+              << info.target_bytes / (1024 * 1024) << " MB\n";
+    std::cout << "[MemoryManager] Total Pages      : " << info.total_pages << "\n";
+    std::cout << "==========================================\n";
+}
+
+ManagedMemoryManager::ManagedMemoryManager(const MemoryManagerLaunchConfig& config)
+    : info_(resolve_memory_manager_launch(config)) {
+    signal(SIGPIPE, SIG_IGN);
+    print_memory_manager_launch_info(info_);
+    manager_ = std::make_unique<MemoryManager>(info_.total_pages, info_.page_size, info_.device_id);
+}
+
+ManagedMemoryManager::~ManagedMemoryManager() {
+    shutdown();
+}
+
+void ManagedMemoryManager::shutdown() {
+    manager_.reset();
+}
+
+bool ManagedMemoryManager::is_running() const {
+    return manager_ != nullptr;
 }

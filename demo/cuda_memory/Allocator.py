@@ -8,6 +8,9 @@ import torch
 from typing import List, Optional, Dict, Any
 
 from .config import Config
+from ._native_libs import load_native_dependencies
+
+load_native_dependencies()
 from . import memory_api
 from .logger import logger
 

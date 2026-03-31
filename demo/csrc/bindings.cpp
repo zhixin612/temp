@@ -1,10 +1,52 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include "include/allocator.h"
+#include "include/memory_manager.h"
 
 namespace py = pybind11;
 
 PYBIND11_MODULE(memory_api, m) {
+    py::class_<ManagedMemoryManager>(m, "_NativeMemoryManager")
+        .def(py::init([](int device_id, double memory_usage, size_t page_size) {
+                py::gil_scoped_release release;
+                MemoryManagerLaunchConfig config;
+                config.device_id = device_id;
+                config.memory_usage = memory_usage;
+                config.page_size = page_size;
+                return std::make_unique<ManagedMemoryManager>(config);
+            }),
+            py::arg("device_id"),
+            py::arg("memory_usage") = 0.95,
+            py::arg("page_size") = 2ULL * 1024 * 1024,
+            "Start a memory manager on a specific GPU."
+        )
+        .def("shutdown", [](ManagedMemoryManager& self) {
+                py::gil_scoped_release release;
+                self.shutdown();
+            },
+            "Stop the memory manager and release all managed pages."
+        )
+        .def("is_running", &ManagedMemoryManager::is_running)
+        .def("get_stats", [](const ManagedMemoryManager& self) {
+                const auto& info = self.info();
+                py::dict stats;
+                stats["device_id"] = info.device_id;
+                stats["memory_usage"] = info.memory_usage;
+                stats["page_size"] = info.page_size;
+                stats["free_bytes"] = info.free_bytes;
+                stats["total_bytes"] = info.total_bytes;
+                stats["target_bytes"] = info.target_bytes;
+                stats["total_pages"] = info.total_pages;
+                return stats;
+            })
+        .def_property_readonly("device_id", &ManagedMemoryManager::device_id)
+        .def_property_readonly("memory_usage", &ManagedMemoryManager::memory_usage)
+        .def_property_readonly("page_size", &ManagedMemoryManager::page_size)
+        .def_property_readonly("free_bytes", &ManagedMemoryManager::free_bytes)
+        .def_property_readonly("total_bytes", &ManagedMemoryManager::total_bytes)
+        .def_property_readonly("target_bytes", &ManagedMemoryManager::target_bytes)
+        .def_property_readonly("total_pages", &ManagedMemoryManager::total_pages);
+
     m.def("init_allocator", &init_allocator, 
           py::arg("worker_id"), 
           py::arg("page_size"), 
